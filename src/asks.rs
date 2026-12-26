@@ -2,7 +2,8 @@
 //! Claude Code tells of a prompt through a hook that this server gives it. The server holds its reply to
 //! the hook until there is an answer; meanwhile the prompt in the terminal works as always, and the first
 //! answer counts. opencode tells in its events, see opencode_events.rs.
-//! An answer names choices by number only. What is sent is made here, from what the program asked.
+//! An answer names choices by number, or is a text of the user's own. What is sent is made here,
+//! from what the program asked.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -23,6 +24,8 @@ pub const SECRET_ENV: &str = "AGENT_DASHBOARD_ASK";
 const HOOK_TIME: u32 = 24 * 60 * 60;
 /// A prompt with more than this is left to the terminal, as the app shows all of it.
 pub const MAX_INPUT: usize = 256 * 1024;
+/// The most that a typed answer or message may hold, in UTF-16 units, as the prompt of a new session.
+pub const MAX_TEXT: usize = 12_000;
 
 /// Whether these arguments of claude start a session that shows prompts. The user's own --settings stay as they are.
 pub fn hooked(args: &[String]) -> bool {
@@ -63,7 +66,7 @@ pub enum Refused {
 pub enum Answer {
     Once,
     Deny,
-    /// The labels that were chosen, for each question.
+    /// The labels that were chosen, or the text that was typed, for each question.
     Picked(Vec<Vec<String>>),
 }
 
@@ -135,7 +138,8 @@ impl Prompt {
         shown
     }
 
-    /// `choice` is 0 (once) or 1 (deny) for a permission, else a list of option numbers for each question.
+    /// `choice` is 0 (once) or 1 (deny) for a permission, else for each question either a list of
+    /// option numbers or a non-empty text of the user's own.
     pub fn answer(&self, choice: &Value) -> Option<Answer> {
         if self.questions.is_empty() {
             return match choice.as_u64()? {
@@ -149,6 +153,13 @@ impl Prompt {
             return None;
         }
         let picked = self.questions.iter().zip(lists).map(|(q, list)| {
+            if let Some(text) = list.as_str() {
+                let text = text.trim();
+                if text.is_empty() || text.encode_utf16().count() > MAX_TEXT {
+                    return None;
+                }
+                return Some(vec![text.to_string()]);
+            }
             let list = list.as_array()?;
             let numbers: Option<BTreeSet<u64>> = list.iter().map(Value::as_u64).collect();
             let numbers = numbers.filter(|n| n.len() == list.len())?;
@@ -256,6 +267,11 @@ impl Asks {
     /// Lets go of what was answered in the terminal. `live` must be new.
     pub fn settle(&self, live: &Live) {
         self.lock().retain(|h| h.open(live));
+    }
+
+    /// Whether a prompt still waits here, so that a message must not be typed over it.
+    pub fn waiting(&self) -> bool {
+        !self.lock().is_empty()
     }
 
     /// Works once for each prompt.
@@ -374,6 +390,58 @@ mod tests {
         assert_eq!(
             waiting.answer().await.unwrap()["hookSpecificOutput"],
             json!({ "hookEventName": "PermissionRequest", "decision": { "behavior": "allow", "updatedInput": input } })
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_a_question_with_text_of_the_users_own() {
+        let asks = Asks::default();
+        let id = |asks: &Asks| {
+            asks.show(&Live::new())[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let updated = |answers: Value| {
+            let mut input = asked()["tool_input"].clone();
+            input["answers"] = answers;
+            input
+        };
+        // Wrong shapes and empty or too-long text leave the prompt waiting.
+        let waiting = asks.hold(asked()).unwrap();
+        let shown = id(&asks);
+        let long = "x".repeat(MAX_TEXT + 1);
+        for bad in [
+            json!(["", [0]]),
+            json!(["   ", [0]]),
+            json!([long, [0]]),
+            json!([0, [0]]),
+            json!([true, [0]]),
+            json!([{ "a": 1 }, [0]]),
+            json!([[0, 1], [0]]),
+            json!(["Green"]),
+        ] {
+            assert_eq!(asks.answer(&shown, &bad), Err(Refused::Choice), "{bad}");
+        }
+        assert_eq!(asks.answer(&shown, &json!(["  Green  ", "Hamster"])), Ok(()));
+        assert_eq!(
+            waiting.answer().await.unwrap()["hookSpecificOutput"]["decision"]["updatedInput"],
+            updated(json!({ "Colour?": "Green", "Pets?": "Hamster" }))
+        );
+        // Numbers for one question, text for the other, in either order.
+        let waiting = asks.hold(asked()).unwrap();
+        let shown = id(&asks);
+        assert_eq!(asks.answer(&shown, &json!([[1], "Hamster"])), Ok(()));
+        assert_eq!(
+            waiting.answer().await.unwrap()["hookSpecificOutput"]["decision"]["updatedInput"],
+            updated(json!({ "Colour?": "Blue, dark", "Pets?": "Hamster" }))
+        );
+        let waiting = asks.hold(asked()).unwrap();
+        let shown = id(&asks);
+        assert_eq!(asks.answer(&shown, &json!(["Green", [0, 2]])), Ok(()));
+        assert_eq!(
+            waiting.answer().await.unwrap()["hookSpecificOutput"]["decision"]["updatedInput"],
+            updated(json!({ "Colour?": "Green", "Pets?": "Cat, Fish" }))
         );
     }
 

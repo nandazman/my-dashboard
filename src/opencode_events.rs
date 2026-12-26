@@ -328,6 +328,15 @@ pub async fn reply(server: &Server, path: &str, body: Value) -> Result<(), Error
     Ok(())
 }
 
+/// Sends a new prompt to a session that is working, to steer it. The id must be one that opencode gave.
+pub async fn prompt(server: &Server, session: &str, text: &str) -> Result<(), Error> {
+    let path = format!("/api/session/{session}/prompt");
+    let body = json!({ "text": text, "delivery": "steer" });
+    let body = ask(server, Method::POST, &path, Some(body)).await?;
+    body.collect().await?;
+    Ok(())
+}
+
 /// Calls `on_session` with the id of the session that is used and keeps `heard` up to date, until
 /// the connection ends.
 pub async fn follow(
@@ -743,5 +752,97 @@ mod tests {
         other["metadata"] = Value::Null;
         hear(&mut heard, "form.created", json!({ "form": other }));
         assert!(heard.asks().is_empty() && heard.asking.len() == 1);
+    }
+
+    #[test]
+    fn answers_a_question_with_text_of_the_users_own() {
+        let (top, mut heard) = (Top::default(), Heard::default());
+        let hear = |heard: &mut Heard, kind: &str, data: Value| {
+            let event = json!({ "type": kind, "data": data });
+            top.prompts(&event, &mut heard.asking);
+        };
+        let id = |heard: &Heard| heard.asks()[0]["id"].as_str().unwrap().to_string();
+        let option = |label: &str| json!({ "value": label, "label": label, "description": "" });
+        let form = json!({ "id": "frm_1", "sessionID": "ses_1", "title": "Questions", "metadata": { "kind": "question" }, "fields": [
+            { "key": "q0", "title": "1", "description": "One?", "type": "string", "options": [option("a"), option("b")], "custom": true },
+            { "key": "q1", "title": "2", "description": "Many?", "type": "multiselect", "options": [option("c"), option("d")] },
+        ] });
+        let path = "/api/session/ses_1/form/frm_1/reply";
+        // Text for the single-select, numbers for the multi-select.
+        hear(&mut heard, "form.created", json!({ "form": form }));
+        let sent = heard.take(&id(&heard), &json!(["mine", [0, 1]])).unwrap();
+        assert_eq!(
+            sent,
+            (path.into(), json!({ "answer": { "q0": "mine", "q1": ["c", "d"] } }))
+        );
+        heard.asking.clear();
+        // Text for both: the multi-select takes a one-element array.
+        hear(&mut heard, "form.created", json!({ "form": form }));
+        let sent = heard.take(&id(&heard), &json!(["mine", "own"])).unwrap();
+        assert_eq!(
+            sent,
+            (path.into(), json!({ "answer": { "q0": "mine", "q1": ["own"] } }))
+        );
+        heard.asking.clear();
+        // Empty text is refused.
+        hear(&mut heard, "form.created", json!({ "form": form }));
+        assert_eq!(
+            heard.take(&id(&heard), &json!(["  ", [0]])),
+            Err(Refused::Choice)
+        );
+    }
+
+    #[tokio::test]
+    async fn sends_a_new_prompt_as_steer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Server {
+            port,
+            password: "secret".into(),
+            database: None,
+            process: None,
+        };
+        let served = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..at]).to_string();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= at + 4 + len {
+                        break;
+                    }
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8(raw).unwrap()
+        });
+        prompt(&server, "ses_1", "go on").await.unwrap();
+        let raw = served.await.unwrap();
+        assert!(
+            raw.starts_with("POST /api/session/ses_1/prompt HTTP/1.1\r\n"),
+            "{raw}"
+        );
+        let login = format!("authorization: Basic {}", base64(b"opencode:secret"));
+        assert!(raw.contains(&login), "{raw}");
+        let body = raw.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({ "text": "go on", "delivery": "steer" })
+        );
     }
 }

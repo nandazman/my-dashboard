@@ -148,10 +148,11 @@ In the list, a click on a session opens it in the app. The arrow of a row unfold
 - **Sub-agents** that work or wait. **"Stop"** beside one ends only that sub-agent.
 - **"Stop main chat"** interrupts the main chat while it works; in opencode this also ends its sub-agents. **"Close session"** ends the program. Each Stop and Close needs a second click.
 - **"Hide"** is on the rows without "Close session". It takes the session off this list and off the page, and deletes nothing. "Show hidden" on the page brings it back. A hidden session that needs you still tells you.
-- **Questions.** Choose one or more options, then click "Send answer".
+- **Questions.** Choose one or more options, or type your own answer, then click "Send answer".
 - **Permissions.** Read what the tool wants to do, then click "Deny", or "Allow once" and "Confirm allow". There is no "always". A request that is too long for the list can only be allowed in the app.
+- **Message.** A session in a terminal of the server has "Message" in its row: write a prompt and send it to give the session new work while it runs. Nothing is sent while a question or permission waits for that session, and a shell has none.
 
-This works for sessions that were started in the dashboard or with `dash`. Some prompts still need the terminal: those of Claude's sub-agents, plans, and answers that you type yourself. "Open in the app" brings you there.
+This works for sessions that were started in the dashboard or with `dash`. Some prompts still need the terminal: those of Claude's sub-agents and plans. "Open in the app" brings you there.
 
 With "Walk around" on, the cat takes a short walk now and then, on the screen that it is on. It is off at first. While a program fills that screen, the cat hides and the notifications wait. A full-screen program on another screen changes nothing.
 
@@ -253,7 +254,7 @@ MIT, see [LICENSE](LICENSE). xterm.js in `static/vendor` and Microsoft's ConPTY 
     target/release/agent-dashboard-rs --link    # a new login link
     cargo test
 
-The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConsole.exe` (from [vendor/conpty](vendor/conpty/README.md)) beside it: the build puts them there. Without exactly those files no terminal starts. `restart.ps1` ends the app, the server and all sessions, and starts the app in `app/target/release` again. The desktop app has its own commands in [app/README.md](app/README.md). The idea of a UI without a browser is on hold: [docs/native-ui.md](docs/native-ui.md).
+The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConsole.exe` (from [vendor/conpty](vendor/conpty/README.md)) beside it: the build puts them there. Without exactly those files no terminal starts. `restart.ps1` ends the app, the server and all sessions, builds both release builds, and starts the app in `app/target/release` again. The desktop app has its own commands in [app/README.md](app/README.md). The idea of a UI without a browser is on hold: [docs/native-ui.md](docs/native-ui.md).
 
 ## Sessions in the app
 
@@ -268,7 +269,7 @@ The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConso
 - Context, on the cards, in the panel and in References, is what the last request held, against the most that the model takes. The tokens are the total of all requests. After a compaction the new size is known with the next answer. opencode only gives the size when a request is over.
 - The maximum of a Claude model comes from a table in `src/meter.rs`, made from Anthropic's documentation: a new model needs a new line there, and shows "maximum unknown" until then. So do Opus 4.6 and Sonnet 4.6 up to 200k, as their log does not tell 200k from 1M. Claude Code can compact earlier than the maximum, by default near 400k for a model with 1M, and holds 200k with `CLAUDE_CODE_DISABLE_1M_CONTEXT`; the log says neither. For opencode it comes from its model list and your own config, not from the config of a project.
 - For opencode the references hold what its write, edit and patch tools wrote, screenshots of commands that ended well, and what the answers name. Files that a shell command changed in another way are not known.
-- Close session, with one confirm click, ends Claude or opencode and everything it started. The history stays: "Copy resume command" goes on with it. There is no such button for a shell, or for a session started outside the app or `dash`.
+- Close session, with one confirm click, ends Claude or opencode and everything it started. The history stays: "Resume" goes on with it in a terminal of the app (it asks first if the session may still run outside the app), and "Copy resume command" copies the line for your own terminal. There is no such button for a shell, or for a session started outside the app or `dash`.
 - opencode 2 is a server and a terminal interface. Each opencode terminal gets its own `opencode serve`, on a free port of this computer and with a password of its own, and shows it with `opencode --server`. The dashboard reads the events there. That server ends with the terminal. With `--server` or `--standalone` of your own the dashboard adds nothing, and then only shows the terminal.
 - A plain `opencode`, started without the dashboard, starts a background server. That one continues every session that has a mark for unfinished work in the database of opencode, also one that still works in the dashboard. opencode has no setting against it, so the dashboard removes the mark of its own sessions when their work starts: `time_suspended` in `session_v2`, and the running rows in `job`. So a session that is cut off, for example by `restart.ps1`, waits for you and does not go on by itself. One case is left: a message that you send while a turn runs is taken over by a background server that starts before that turn ends.
 - opencode 2 keeps sessions in other tables of its database than opencode 1. The dashboard reads both, and shows a session once. At its first start, opencode 2 copies the sessions of opencode 1 into its tables and deletes their old events, so copy `opencode.db*` before that if you want to keep them. A session started outside the dashboard can show as idle while one step is silent for more than 2 minutes, because opencode writes its text when the step ends.

@@ -52,6 +52,7 @@ svg { display: block; flex: none; }
 .subs .d { grid-column: 2; color: var(--muted); font-size: 0.86rem; overflow-wrap: anywhere; } .subs :is(.permission, .answer) .d, :is(.permission, .answer) ~ .inside .d { color: var(--text); }
 .subs .halt { grid-area: 1 / 3 / span 2; align-self: center; } .subs .halt.asks { grid-area: 3 / 2 / auto / -1; margin: 0.2rem 0 0.3rem; }
 .prompts, .alone, .prompt, .question { display: flex; flex-direction: column; gap: 0.5rem; } .prompts { gap: 0.8rem; margin-left: -1.55rem; } .alone { align-items: flex-start; }
+.question .options { display: flex; flex-direction: column; gap: 0.5rem; }
 .prompts p, .alone p { line-height: 1.4; overflow-wrap: anywhere; } .prompts .k { font-size: 0.86rem; } .prompts .k:empty, .alone .q:empty { display: none; } .prompts .q, .alone .q { font-weight: 600; }
 .what { padding: 0.55rem 0.65rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
 /* Nothing in here may be cut or hidden, also no spaces: the user allows what they read. */
@@ -66,6 +67,12 @@ svg { display: block; flex: none; }
 .prompts:not([hidden]) ~ .acts { margin-left: -1.55rem; padding-top: 0.6rem; border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent); }
 .btn { height: 2.15rem; padding: 0 0.75rem; border-radius: 6px; box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 35%, transparent); font-weight: 600; white-space: nowrap; }
 .btn.risk { color: var(--danger); box-shadow: inset 0 0 0 1px var(--danger); } .btn.main { background: var(--accent); color: var(--surface); box-shadow: none; } .btn:disabled { opacity: 0.6; }
+/* The two composers: a text of the user's own. While one is open the popup takes the keyboard (popup.rs). */
+.btn.small { height: 1.8rem; padding: 0 0.6rem; font-size: 0.86rem; font-weight: 500; align-self: flex-start; }
+.answer-text, .message-text { width: 100%; min-height: 2.6rem; max-height: 8rem; resize: vertical; padding: 0.5rem 0.65rem; border: 1px solid var(--done); border-radius: 6px; background: var(--surface); color: inherit; font: inherit; user-select: text; cursor: text; }
+.answer-text:disabled, .message-text:disabled { opacity: 0.55; }
+.composer { display: flex; flex-direction: column; gap: 0.35rem; }
+.composer .acts { justify-content: flex-end; }
 #told { padding: 0.5rem 1rem 0.65rem; border-top: 1px solid var(--line); overflow-wrap: anywhere; } #told b { display: block; font-weight: 600; } #told b:empty { display: none; }
 #menu { width: 15rem; left: auto; padding: 0.35rem; } .lefty #menu { left: 24px; right: auto; }
 #menu button { display: flex; align-items: center; gap: 0.6rem; min-height: 2.2rem; padding: 0 0.6rem; border-radius: 6px; width: 100%; }

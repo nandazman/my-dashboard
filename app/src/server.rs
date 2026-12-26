@@ -34,16 +34,29 @@ pub enum Act {
         ask: String,
         choice: Choice,
     },
+    /// Sends a new message to the program in this terminal.
+    Message {
+        terminal: String,
+        text: String,
+    },
 }
 
-/// The numbers of the options. Only these are sent, never a text or a command.
+/// The numbers of the options, or a text of the user's own. Never a command.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Choice {
     /// Of a permission.
     One(u8),
     /// For each question.
-    Lists(Vec<Vec<u8>>),
+    Lists(Vec<Pick>),
+}
+
+/// One question's answer: the numbers of the options, or a text of the user's own.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Pick {
+    Numbers(Vec<u8>),
+    Text(String),
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -277,6 +290,9 @@ impl Client {
                 "answer",
                 json!({ "terminal": terminal, "ask": ask, "choice": choice }),
             ),
+            Act::Message { terminal, text } => {
+                ("message", json!({ "terminal": terminal, "text": text }))
+            }
         };
         let answer = self
             .agent
@@ -425,8 +441,12 @@ mod tests {
         for (choice, sent) in [
             (Choice::One(0), json!(0)),
             (
-                Choice::Lists(vec![vec![1], vec![0, 2]]),
+                Choice::Lists(vec![Pick::Numbers(vec![1]), Pick::Numbers(vec![0, 2])]),
                 json!([[1], [0, 2]]),
+            ),
+            (
+                Choice::Lists(vec![Pick::Text("mine".into()), Pick::Numbers(vec![0, 2])]),
+                json!(["mine", [0, 2]]),
             ),
         ] {
             let act = Act::Answer {
@@ -443,6 +463,20 @@ mod tests {
                 )
             );
         }
+        assert_eq!(
+            post(
+                Act::Message {
+                    terminal: "t1".into(),
+                    text: "go on".into()
+                },
+                ("200 OK", said("Sent."))
+            ),
+            (
+                "POST /api/message HTTP/1.1".into(),
+                json!({ "terminal": "t1", "text": "go on" }),
+                Ok("Sent.".into())
+            )
+        );
         let odd = post(Act::Close("t1".into()), ("502 Bad Gateway", "x".into())).2;
         assert_eq!(odd, Err("The server answered: 502 Bad Gateway.".into()));
     }

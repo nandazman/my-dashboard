@@ -134,6 +134,19 @@ impl Start {
         })
     }
 
+    /// Goes on with a session, with the arguments of `runs::resume_command`. None for an id that has none.
+    pub fn resume(tool: Tool, id: &str, cwd: String) -> Option<Self> {
+        let line = runs::resume_command(tool.name(), id, None)?;
+        Some(Self {
+            tool,
+            args: line.split(' ').skip(1).map(Into::into).collect(),
+            cwd,
+            env: None,
+            size: FIRST_SIZE,
+            recorded: Some(id.into()),
+        })
+    }
+
     /// `origin` is that of this server. The one of opencode runs when this returns.
     fn spec(&self, origin: &str) -> Result<Started, Error> {
         let command = self.tool.command()?;
@@ -363,6 +376,37 @@ impl Terminal {
         let (path, body) = lock(&self.heard).take(id, choice)?;
         let sent = opencode_events::reply(server, &path, body).await;
         sent.map_err(|_| Refused::Gone)
+    }
+
+    /// Sends a new message to the program, as if it were typed. Nothing is sent while a prompt waits,
+    /// so that the message cannot answer it by accident. A shell has no chat to write to.
+    pub async fn message(&self, text: &str) -> Result<(), Error> {
+        if self.tool == Tool::Shell {
+            return Err("A shell has no chat to write to.".into());
+        }
+        if let Some(server) = &self.server {
+            if !lock(&self.heard).asking.is_empty() {
+                return Err("Nothing sent: answer what it asks first.".into());
+            }
+            let session = self
+                .recorded()
+                .ok_or("Nothing is recorded yet, so it cannot be sent.")?;
+            return opencode_events::prompt(server, &session, text).await;
+        }
+        if self.asks.waiting() {
+            return Err("Nothing sent: answer what it asks first.".into());
+        }
+        // As the reply box of the page (public/term.js): one paste, then Enter, so that a line break
+        // inside does not send the first half.
+        let paste = format!("\x1b[200~{text}\x1b[201~");
+        let sent = self
+            .alone(false, async {
+                self.session.write(paste.into()).await;
+                sleep(Duration::from_millis(100)).await;
+                self.session.write(Bytes::from_static(b"\r")).await;
+            })
+            .await;
+        sent.ok_or_else(|| "It took too long to send.".into())
     }
 
     pub fn recorded(&self) -> Option<String> {

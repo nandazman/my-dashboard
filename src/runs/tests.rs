@@ -909,3 +909,29 @@ fn gives_the_steps_of_a_log_newest_first_as_it_grows() {
     assert!(scan.log("s1", "").unwrap().main);
     assert!(scan.log("s1", "b").is_none() && scan.log("s2", "").is_none());
 }
+
+#[test]
+fn lists_a_session_copied_to_two_folders_once() {
+    let now = js::now();
+    let at = "2026-01-01T00:00:00.000Z";
+    // The folders are read by name, so each is the newer one in turn.
+    for (new, old) in [(".", "../other"), ("../other", ".")] {
+        let temp = Temp::new();
+        for (folder, text, age) in [(new, "new", 1.0), (old, "old", 5.0)] {
+            let main = format!("{folder}/s.jsonl");
+            let agent = format!("{folder}/s/subagents/agent-a.jsonl");
+            temp.log(&main, &[user(at, text)]);
+            temp.log(&agent, &[user(at, text), says(at, "end_turn", text)]);
+            temp.set_time(&main, now - age * MINUTE);
+            temp.set_time(&agent, now - age * MINUTE);
+        }
+        let scan = temp.scan(now);
+        assert_eq!(scan.sessions.len(), 1);
+        assert_eq!(scan.sessions[0].title, "new");
+        assert_eq!(scan.chat("s").unwrap().request, "new");
+        assert_eq!(scan.detail("a", "").unwrap().report(), "new");
+        assert_eq!(scan.exact("a", "s").unwrap().report(), "new");
+        let file = scan.log("s", "").unwrap().file;
+        assert!(!fs::read_to_string(file).unwrap().contains("old"));
+    }
+}

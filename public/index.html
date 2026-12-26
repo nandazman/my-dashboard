@@ -450,6 +450,7 @@ RunsDraw.setup({
   again: (id) => newSession(id),
   stop: (id, agent) => stopWork(id, agent).then(toast),
   close: closeSession,
+  resume: resumeSession,
   session: showSession,
 });
 $('#body').after(TermView.pane);
@@ -466,6 +467,13 @@ async function stopWork(session, agent) {
     poll();
     return message;
   } catch (e) { return e.message; }
+}
+
+async function resumeSession(session) {
+  try {
+    const { terminal } = await post('/api/open-session', { session, resume: true });
+    await showStarted(terminal);
+  } catch (e) { toast(`Not resumed. ${e.message}`); }
 }
 
 async function closeSession(s) {

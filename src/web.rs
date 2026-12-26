@@ -129,6 +129,7 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
         .route("/api/stop", any(post_stop))
         .route("/api/close-session", any(post_close))
         .route("/api/answer", any(post_answer))
+        .route("/api/message", any(post_message))
         .route("/api/hide", any(post_hide))
         .route(asks::HOOK_PATH, post(hold_prompt))
         .route("/api/open-folder", any(post_folder))
@@ -781,9 +782,54 @@ async fn answer_prompt(app: &App, body: Value) -> Reply {
             (StatusCode::CONFLICT, message.into())
         }
         Ok(Err(Refused::Choice)) => {
-            let message = "Nothing sent: choose an answer for each question.";
+            let message = "Nothing sent: choose or write an answer for each question.";
             (StatusCode::BAD_REQUEST, message.into())
         }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn post_message(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    answer(match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => send_message(&app, body).await,
+        Err(refused) => refused,
+    })
+}
+
+/// Sends a new message to the program in a terminal of this server. Nothing is sent while a prompt waits.
+async fn send_message(app: &App, body: Value) -> Reply {
+    let terminal = body["terminal"].as_str().unwrap_or("");
+    let Some(terminal) = app.terminals.running(terminal) else {
+        let message = "That session does not run in this app.";
+        return (StatusCode::NOT_FOUND, message.into());
+    };
+    let text = body["text"].as_str().unwrap_or("");
+    if js::trim(text).is_empty() {
+        return (StatusCode::BAD_REQUEST, "Write a message first.".into());
+    }
+    if text.encode_utf16().count() > asks::MAX_TEXT {
+        let message = format!("The message is over {} characters.", asks::MAX_TEXT);
+        return (StatusCode::PAYLOAD_TOO_LARGE, message);
+    }
+    // A control character could end the paste early or press a key of its own.
+    if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        let message = "The message has a character that cannot be sent.";
+        return (StatusCode::BAD_REQUEST, message.into());
+    }
+    if terminal.tool == Tool::Claude {
+        terminal.asks.settle(&*app.live.fresh().await);
+    }
+    let text = text.to_string();
+    // On its own, so that a page that goes away does not leave it half sent.
+    let work = tokio::spawn(async move { terminal.message(&text).await });
+    match work.await {
+        Ok(Ok(())) => (StatusCode::OK, "Sent.".into()),
+        Ok(Err(why)) => (StatusCode::CONFLICT, why.to_string()),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -830,6 +876,9 @@ async fn hide_sessions(app: &App, mut body: Value) -> Reply {
 
 async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
     let fail = |status, message: &str| Err((status, message.to_string()));
+    if body["resume"] == true {
+        return resume_session(app, body).await;
+    }
     let tool = body["tool"].as_str().unwrap_or("claude");
     let Some(tool) = Tool::parse(tool) else {
         return fail(StatusCode::BAD_REQUEST, "Unknown program.");
@@ -858,6 +907,34 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
     };
     let start = Start::fresh(tool, prompt, cwd).map_err(not_started)?;
     app.terminals.start(start).await.map_err(not_started)
+}
+
+/// Only the id comes from the request: the program and the folder are those of the listed session.
+async fn resume_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
+    let fail = |status, message: &str| Err((status, message.to_string()));
+    let sessions = app.sessions().await;
+    let Some(known) = sessions.into_iter().find(|s| body["session"] == *s.id) else {
+        return fail(StatusCode::NOT_FOUND, "Unknown session.");
+    };
+    // Two programs would write to the same session.
+    if known.terminal.is_some_and(|t| t.exited.is_none()) {
+        return fail(StatusCode::CONFLICT, "That session already runs here.");
+    }
+    let Some(cwd) = known.cwd else {
+        let message = "The folder of that session no longer exists.";
+        return fail(StatusCode::CONFLICT, message);
+    };
+    let tool = known.source.and_then(Tool::parse).unwrap_or(Tool::Claude);
+    let start = known
+        .resume
+        .and_then(|_| Start::resume(tool, &known.id, cwd));
+    let Some(start) = start else {
+        return fail(StatusCode::CONFLICT, "That session cannot be resumed.");
+    };
+    app.terminals.start(start).await.map_err(|e| {
+        let message = format!("Could not start {}: {e}", tool.name());
+        (StatusCode::INTERNAL_SERVER_ERROR, message)
+    })
 }
 
 async fn named(app: &App, body: &Value) -> Option<Named> {

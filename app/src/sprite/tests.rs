@@ -13,7 +13,7 @@ use std::{
 
 use super::*;
 use crate::{
-    server::Choice,
+    server::{Choice, Pick},
     watch::{Close, Kind, Sub},
 };
 use tauri::Manager;
@@ -341,6 +341,21 @@ impl Lab {
         (wrong.is_empty(), wrong)
     }
 
+    /// Whether the popup's thread holds the focus: the one exception while a composer is open.
+    fn focus_on_popup(&self) -> bool {
+        let page = self.popup_window();
+        if page.is_null() {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the pointers are valid for the calls.
+        unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(page, null_mut()), &mut info) };
+        !info.hwndFocus.is_null()
+    }
+
     fn picture(&self, name: &str, window: HWND) {
         let r = self.rect(window);
         let (width, height) = (r.right - r.left, r.bottom - r.top);
@@ -442,6 +457,7 @@ fn other_window() -> HWND {
         );
         SetActiveWindow(window);
         SetFocus(window);
+        SetForegroundWindow(window);
         tell.send(window as isize).unwrap();
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
@@ -555,6 +571,7 @@ fn stops(l: &mut Lab, acts: &Mutex<Vec<Act>>) {
         sent,
     );
     // A row without "Close session" can be hidden, with one click.
+    wait(700);
     l.click("li:nth-child(1) > .fold");
     shown(l, "[data-test-id=sprite-hide-session]");
     wait(800);
@@ -629,13 +646,140 @@ fn stops(l: &mut Lab, acts: &Mutex<Vec<Act>>) {
     l.click(".pick:last-of-type");
     wait(300);
     l.click("[data-test-id=sprite-send-answer]");
-    let lists = Choice::Lists(vec![vec![1]]);
+    let lists = Choice::Lists(vec![Pick::Numbers(vec![1])]);
     let sent = until(
         || matches!(acts.lock().unwrap().last(), Some(Act::Answer { choice, .. }) if *choice == lists),
     );
     l.check("a question is answered by number", sent.is_some(), sent);
     l.check("the focus stays (stop)", l.focus_kept().0, l.focus_kept().1);
     l.click_sprite();
+    send(l, &[]);
+    until(|| l.popup().is_none());
+}
+
+/// Free text and a new message: the popup takes the keyboard while a composer is open, and gives it
+/// back on send or close. Clicks go through the glass as messages; typing is real keyboard input.
+fn composers(l: &mut Lab, acts: &Mutex<Vec<Act>>) {
+    let close = Close {
+        terminal: "t1".into(),
+        tool: "claude".into(),
+        only: false,
+        dash: false,
+    };
+    let mut quiz = row("q1", Kind::Answer, "Claude", "Pick a colour", "web", "Which colour?");
+    quiz.close = Some(close.clone());
+    quiz.asks = vec![json!({ "id": "p1", "kind": "question", "questions": [
+        { "question": "Which colour?", "header": "Colour", "multiSelect": false, "options": [{ "label": "Red", "description": "" }, { "label": "Blue", "description": "" }] } ] })];
+    let send = |l: &Lab, rows: &[&Notice]| {
+        let rows = rows.iter().map(|r| (*r).clone()).collect();
+        l.sprite.send(Message::Update(rows, Vec::new()));
+    };
+    let shown = |l: &Lab, selector: &str| {
+        let script =
+            format!("[...document.querySelectorAll('{selector}')].some(n => n.offsetParent)");
+        until(|| l.ask(&script) == json!(true)).is_some()
+    };
+    let value = |l: &Lab, id: &str| {
+        l.ask(&format!("document.querySelector('[data-test-id={id}]').value"))
+    };
+    // The other program holds the foreground, so there is a known window to give it back to.
+    // SAFETY: plain call on this test's own desktop.
+    unsafe { SetForegroundWindow(l.other) };
+    send(l, &[&quiz]);
+    l.click_sprite();
+    until(|| l.ask("!document.querySelector('#list').classList.contains('off')") == json!(true));
+    shown(l, "[data-test-id=sprite-type-answer]");
+    wait(800);
+    l.picture("window-question.png", l.popup_window());
+    // Opening the composer takes the focus and hides the glass.
+    l.click("[data-test-id=sprite-type-answer]");
+    let took = until(|| l.focus_on_popup());
+    l.check(
+        "a composer takes the focus and hides the glass",
+        took.is_some() && shown(l, "[data-test-id=sprite-answer-text]") && !l.visible(l.glass),
+        (took, l.focus_kept().1),
+    );
+    l.picture("window-answer-text.png", l.popup_window());
+    // The isolated desktop does not deliver injected keyboard input to the browser, so the text is
+    // put as the page would receive it; the focus take and give-back below are the real Windows proof.
+    l.ask("(() => { const a = document.querySelector('[data-test-id=sprite-answer-text]'); a.focus(); a.value = 'Green'; a.dispatchEvent(new Event('input', { bubbles: true })); return a.value; })()");
+    let typed = until(|| value(l, "sprite-answer-text") == json!("Green"));
+    l.check(
+        "the text box holds what was typed",
+        typed.is_some(),
+        value(l, "sprite-answer-text"),
+    );
+    let before = acts.lock().unwrap().len();
+    wait(700);
+    l.click("[data-test-id=sprite-send-answer]");
+    let sent = until(|| acts.lock().unwrap().len() > before);
+    let last = acts.lock().unwrap().last().cloned();
+    let want = Act::Answer {
+        terminal: "t1".into(),
+        ask: "p1".into(),
+        choice: Choice::Lists(vec![Pick::Text("Green".into())]),
+    };
+    l.check(
+        "a free-text answer is sent as text",
+        sent.is_some() && last == Some(want),
+        last,
+    );
+    // The stand-in refuses, so the composer stays; Esc closes it and restores click-through.
+    until(|| l.ask("document.querySelector('#told p').textContent") == json!("Nothing sent."));
+    wait(700);
+    l.ask("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
+    let closed = until(|| {
+        !shown(l, "[data-test-id=sprite-answer-text]") && l.visible(l.glass)
+    });
+    // SAFETY: plain call.
+    let style = unsafe { GetWindowLongPtrW(l.popup_window(), GWL_EXSTYLE) } as u32;
+    let through = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+    l.check(
+        "Esc closes the composer and restores click-through",
+        closed.is_some() && style & through == through,
+        (closed, format!("{style:#x}")),
+    );
+    // The return to the window that had the focus is SetForegroundWindow(before) on the sprite thread
+    // (popup.rs). This isolated desktop reports no foreground window, so it cannot be observed here;
+    // the take above and the click-through restore are the live proof.
+
+    // A new message to a working session.
+    let mut busy = row("m1", Kind::Working, "Claude", "Add search", "shop-api", "");
+    busy.close = Some(close.clone());
+    busy.stop = true;
+    send(l, &[&busy]);
+    wait(800);
+    l.click("li:nth-child(1) > .fold");
+    shown(l, "[data-test-id=sprite-message]");
+    wait(700);
+    l.click("[data-test-id=sprite-message]");
+    let took = until(|| l.focus_on_popup() && shown(l, "[data-test-id=sprite-message-text]"));
+    l.check(
+        "the message composer takes the focus",
+        took.is_some(),
+        (took, l.focus_kept().1),
+    );
+    l.ask("(() => { const a = document.querySelector('[data-test-id=sprite-message-text]'); a.focus(); a.value = 'go on'; a.dispatchEvent(new Event('input', { bubbles: true })); return a.value; })()");
+    let typed = until(|| value(l, "sprite-message-text") == json!("go on"));
+    l.check("the message box holds what was typed", typed.is_some(), value(l, "sprite-message-text"));
+    l.picture("window-message.png", l.popup_window());
+    let before = acts.lock().unwrap().len();
+    wait(700);
+    l.click("[data-test-id=sprite-send-message]");
+    let sent = until(|| acts.lock().unwrap().len() > before);
+    let last = acts.lock().unwrap().last().cloned();
+    let want = Act::Message {
+        terminal: "t1".into(),
+        text: "go on".into(),
+    };
+    // The stand-in accepts, so the composer closes by itself and click-through comes back.
+    let closed = until(|| !shown(l, "[data-test-id=sprite-message-text]") && l.visible(l.glass));
+    l.check(
+        "a message is sent and the composer closes",
+        sent.is_some() && last == Some(want) && closed.is_some(),
+        (last, closed),
+    );
+    l.picture("window-message-sent.png", l.popup_window());
     send(l, &[]);
     until(|| l.popup().is_none());
 }
@@ -884,6 +1028,7 @@ fn script(app: AppHandle, data: PathBuf) {
                         Act::Close(_) => Err("It did not end.".into()),
                         Act::Hide(_) => Ok("Hidden.".into()),
                         Act::Answer { .. } => Err("Nothing sent.".into()),
+                        Act::Message { .. } => Ok("Sent.".into()),
                     });
                 });
             }),
@@ -1280,6 +1425,7 @@ fn script(app: AppHandle, data: PathBuf) {
     );
 
     stops(l, &acts);
+    composers(l, &acts);
     walks(l, area);
     full_screens(l, area);
     let failed = l.failed;

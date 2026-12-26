@@ -1252,6 +1252,34 @@ fn passes_the_prompt_to_the_command_as_one_argument() {
     assert_eq!(start("shell", "")["args"], json!([]));
 }
 
+#[test]
+fn resumes_a_session_by_its_id_alone() {
+    let home = Home::new();
+    home.log("here.jsonl", &[typed(home.path())]);
+    let code = format!("{SERVE} {ECHO}; setInterval(() => {{}}, 1000)");
+    let (echo, out) = (home.put("echo.js", code), home.0.join("out.json"));
+    let command = json!([node(), echo, out]).to_string();
+    let server = Server::start(&home, &[("OPEN_SESSION_CMD", &command)]);
+    let token = server.token();
+    let resume = |session: &str| {
+        // Nothing but the id counts.
+        let body = json!({ "resume": true, "session": session, "tool": "shell", "cwd": "C:\\", "prompt": "x" });
+        server.post(&token, "/api/open-session", &[], &body.to_string())
+    };
+    assert_eq!(resume("nobody").status, 404);
+    let reply = resume("here");
+    assert_eq!(reply.status, 200, "{}", reply.text);
+    let ran = wait_for(&out).unwrap();
+    assert_eq!(ran["cwd"], json!(home.path()));
+    // After --settings, the hook for prompts.
+    assert_eq!(
+        ran["args"].as_array().unwrap()[2..],
+        [json!("--resume"), json!("here")]
+    );
+    let again = resume("here");
+    assert_eq!(again.status, 409, "{}", again.text);
+}
+
 /// The prompts of a terminal that the app can answer.
 fn asks(server: &Server, terminal: &str) -> Vec<Value> {
     let body = server.json("/api/runs");
@@ -1393,6 +1421,130 @@ fn a_held_prompt_is_answered_once_and_only_by_the_page() {
     drop(socket);
     wait_asks(&server, &terminal, 0);
     assert_eq!(answer(&id, json!(0)), 409);
+}
+
+#[test]
+fn a_message_is_typed_only_with_the_checks_and_not_over_a_prompt() {
+    let home = Home::new();
+    home.log("here.jsonl", &[typed(home.path())]);
+    // Stands for claude: tells its secret, and keeps what is typed to it.
+    let code = "require('fs').writeFileSync(process.argv[2], JSON.stringify({ secret: process.env.AGENT_DASHBOARD_ASK ?? null })); let buf = ''; process.stdin.on('data', (d) => { buf += d.toString('latin1'); require('fs').writeFileSync(process.argv[3], buf); }); setInterval(() => {}, 1000)";
+    let code = format!("{SERVE} {code}");
+    let (script, out, input) = (
+        home.put("claude.js", code),
+        home.0.join("out.json"),
+        home.0.join("in.txt"),
+    );
+    let command = json!([node(), script, out, input]).to_string();
+    let server = Server::start(&home, &[("OPEN_SESSION_CMD", &command)]);
+    let token = server.token();
+    let open = |tool: &str| {
+        let body = json!({ "tool": tool, "prompt": "hi", "session": "here" }).to_string();
+        let reply = server.post(&token, "/api/open-session", &[], &body);
+        let reply: Value = serde_json::from_str(&reply.text).unwrap();
+        reply["terminal"].as_str().unwrap().to_string()
+    };
+    let terminal = open("claude");
+    let secret = wait_for(&out).unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let shell = open("shell");
+    let url = "/api/message";
+    let msg = |t: &str, text: &str| json!({ "terminal": t, "text": text }).to_string();
+    let zeros = "0".repeat(64);
+    assert_eq!(server.send("GET", url, &[], "").status, 405);
+    assert_eq!(
+        server.post(&token, url, &[("cookie", "")], &msg(&terminal, "hi")).status,
+        401
+    );
+    assert_eq!(
+        server.post(&token, url, &[("x-open-token", &zeros)], &msg(&terminal, "hi")).status,
+        403
+    );
+    assert_eq!(
+        server.post(&token, url, &[("origin", "http://evil.example")], &msg(&terminal, "hi")).status,
+        403
+    );
+    assert_eq!(server.post(&token, url, &[], &msg(&shell, "hi")).status, 409);
+    assert_eq!(server.post(&token, url, &[], &msg(&terminal, "   ")).status, 400);
+    assert_eq!(server.post(&token, url, &[], &msg(&terminal, "a\u{1b}b")).status, 400);
+    assert_eq!(server.post(&token, url, &[], &msg(&terminal, &"x".repeat(13_000))).status, 413);
+    assert_eq!(server.post(&token, url, &[], &msg("nope", "hi")).status, 404);
+
+    let hook =
+        json!({ "session_id": "x", "tool_name": "Bash", "tool_input": { "command": "echo 1" } })
+            .to_string();
+    let mine = ("x-ask-secret", secret.as_str());
+    std::thread::scope(|threads| {
+        let held = threads.spawn(|| {
+            server.send("POST", "/hook/permission", &[mine, ("content-type", "application/json")], &hook)
+        });
+        let id = wait_asks(&server, &terminal, 1).remove(0)["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // A prompt waits, so nothing is typed over it.
+        assert_eq!(server.post(&token, url, &[], &msg(&terminal, "hello")).status, 409);
+        assert!(fs::read_to_string(&input).unwrap_or_default().is_empty());
+        let body = json!({ "terminal": terminal, "ask": id, "choice": 0 }).to_string();
+        assert_eq!(server.post(&token, "/api/answer", &[], &body).status, 200);
+        held.join().unwrap();
+        // Now it goes, as one paste.
+        assert_eq!(server.post(&token, url, &[], &msg(&terminal, "hello world")).status, 200);
+    });
+    let mut text = String::new();
+    for _ in 0..100 {
+        text = fs::read_to_string(&input).unwrap_or_default();
+        if text.contains("hello world") {
+            break;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    assert!(text.contains("hello world"), "{text:?}");
+}
+
+#[test]
+fn a_free_text_answer_reaches_the_hook() {
+    let home = Home::new();
+    home.log("here.jsonl", &[typed(home.path())]);
+    let code = "require('fs').writeFileSync(process.argv[2], JSON.stringify({ secret: process.env.AGENT_DASHBOARD_ASK ?? null })); setInterval(() => {}, 1000)";
+    let code = format!("{SERVE} {code}");
+    let (script, out) = (home.put("claude.js", code), home.0.join("out.json"));
+    let command = json!([node(), script, out]).to_string();
+    let server = Server::start(&home, &[("OPEN_SESSION_CMD", &command)]);
+    let token = server.token();
+    let body = json!({ "tool": "claude", "prompt": "hi", "session": "here" }).to_string();
+    let reply: Value =
+        serde_json::from_str(&server.post(&token, "/api/open-session", &[], &body).text).unwrap();
+    let terminal = reply["terminal"].as_str().unwrap().to_string();
+    let secret = wait_for(&out).unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hook = json!({ "session_id": "x", "tool_name": "AskUserQuestion", "tool_input": { "questions": [
+        { "question": "Colour?", "header": "C", "multiSelect": false, "options": [{ "label": "Red", "description": "" }] } ] } }).to_string();
+    let mine = ("x-ask-secret", secret.as_str());
+    std::thread::scope(|threads| {
+        let held = threads.spawn(|| {
+            server.send("POST", "/hook/permission", &[mine, ("content-type", "application/json")], &hook)
+        });
+        let id = wait_asks(&server, &terminal, 1).remove(0)["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let answer = |choice: Value| {
+            let body = json!({ "terminal": terminal, "ask": id, "choice": choice }).to_string();
+            server.post(&token, "/api/answer", &[], &body).status
+        };
+        assert_eq!(answer(json!(["   "])), 400);
+        assert_eq!(answer(json!(["Green"])), 200);
+        let reply: Value = serde_json::from_str(&held.join().unwrap().text).unwrap();
+        assert_eq!(
+            reply["hookSpecificOutput"]["decision"]["updatedInput"]["answers"],
+            json!({ "Colour?": "Green" })
+        );
+    });
 }
 
 #[test]
