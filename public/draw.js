@@ -50,7 +50,7 @@ const RunsDraw = (() => {
   .halt { display: flex; flex-wrap: wrap; gap: 0.35rem; }
   .halt p { flex: 1 1 100%; }
   .halt p:empty { display: none; }
-  .tool-acts .shut.asks { flex: 1 1 100%; justify-content: flex-end; }
+  .tool-acts .shut.asks { order: 1; flex: 1 1 100%; justify-content: flex-end; }
   .tool-acts .shut p { text-align: right; }
   .halt .risk { color: var(--danger); box-shadow: inset 0 0 0 1px var(--danger); }
   /* On a step card it is the lower end of the card. */
@@ -472,7 +472,7 @@ const RunsDraw = (() => {
     terminal.type = 'button';
     terminal.dataset.testId = `session-open-terminal-${id}`;
     terminal.onclick = () => go.mode('terminal');
-    acts.append(copy, again, terminal, makeStop(s.id, null, `session-stop-${id}`), makeClose(`session-close-${id}`));
+    acts.append(copy, makeResume(`runs-resume-${id}`), again, terminal, makeStop(s.id, null, `session-stop-${id}`), makeClose(`session-close-${id}`));
     tools.append(toggle, acts);
     const from = el('p'), link = el('button', 'link');
     link.type = 'button';
@@ -488,6 +488,24 @@ const RunsDraw = (() => {
       await navigator.clipboard.writeText(text);
       toast(`Copied ${what}.`);
     } catch { toast('Could not copy. The browser refused the clipboard.'); }
+  }
+
+  // Asks first only if another program may still write to the session.
+  function makeResume(testId) {
+    let now = null;
+    const resume = () => go.resume(now.id);
+    const box = makeConfirm(['Resume', 'Confirm resume', 'Resuming…'], testId, resume), update = box.update;
+    const first = box.firstChild, ask = first.onclick;
+    const atOnce = async () => { first.disabled = true; await resume(); first.disabled = false; };
+    box.classList.add('shut');
+    first.className = 'btn quiet';
+    box.update = (s) => {
+      now = s;
+      const elsewhere = s.opened === 'outside' || s.status !== 'idle';
+      first.onclick = elsewhere ? ask : atOnce;
+      update(!runsHere(s) && !!s.resume, 'Resume', elsewhere ? 'It may still be running outside the app. Two programs would then write to the same session.' : '');
+    };
+    return box;
   }
 
   // ctx: mode, picked (agent id), now, project, parent { id, title, listed } or null, info (from /api/session) or null.
@@ -529,7 +547,8 @@ const RunsDraw = (() => {
     if (shape === 'canvas') node.canvas.draw(sessionGraph(s, picked, now));
     if (shape === 'references') node.refs.update(s);
     // "Continue in new session" would start claude.
-    const [copy, again, terminal, stop, close] = tools.lastChild.children;
+    const [copy, resume, again, terminal, stop, close] = tools.lastChild.children;
+    resume.update(s);
     terminal.hidden = !s.terminal;
     stop.update(runsHere(s) && !!s.mainWorking && !s.waiting, 'Stop the main chat');
     close.update(s);

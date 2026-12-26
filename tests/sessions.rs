@@ -1252,6 +1252,34 @@ fn passes_the_prompt_to_the_command_as_one_argument() {
     assert_eq!(start("shell", "")["args"], json!([]));
 }
 
+#[test]
+fn resumes_a_session_by_its_id_alone() {
+    let home = Home::new();
+    home.log("here.jsonl", &[typed(home.path())]);
+    let code = format!("{SERVE} {ECHO}; setInterval(() => {{}}, 1000)");
+    let (echo, out) = (home.put("echo.js", code), home.0.join("out.json"));
+    let command = json!([node(), echo, out]).to_string();
+    let server = Server::start(&home, &[("OPEN_SESSION_CMD", &command)]);
+    let token = server.token();
+    let resume = |session: &str| {
+        // Nothing but the id counts.
+        let body = json!({ "resume": true, "session": session, "tool": "shell", "cwd": "C:\\", "prompt": "x" });
+        server.post(&token, "/api/open-session", &[], &body.to_string())
+    };
+    assert_eq!(resume("nobody").status, 404);
+    let reply = resume("here");
+    assert_eq!(reply.status, 200, "{}", reply.text);
+    let ran = wait_for(&out).unwrap();
+    assert_eq!(ran["cwd"], json!(home.path()));
+    // After --settings, the hook for prompts.
+    assert_eq!(
+        ran["args"].as_array().unwrap()[2..],
+        [json!("--resume"), json!("here")]
+    );
+    let again = resume("here");
+    assert_eq!(again.status, 409, "{}", again.text);
+}
+
 /// The prompts of a terminal that the app can answer.
 fn asks(server: &Server, terminal: &str) -> Vec<Value> {
     let body = server.json("/api/runs");

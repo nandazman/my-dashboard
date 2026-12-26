@@ -134,6 +134,19 @@ impl Start {
         })
     }
 
+    /// Goes on with a session, with the arguments of `runs::resume_command`. None for an id that has none.
+    pub fn resume(tool: Tool, id: &str, cwd: String) -> Option<Self> {
+        let line = runs::resume_command(tool.name(), id, None)?;
+        Some(Self {
+            tool,
+            args: line.split(' ').skip(1).map(Into::into).collect(),
+            cwd,
+            env: None,
+            size: FIRST_SIZE,
+            recorded: Some(id.into()),
+        })
+    }
+
     /// `origin` is that of this server. The one of opencode runs when this returns.
     fn spec(&self, origin: &str) -> Result<Started, Error> {
         let command = self.tool.command()?;

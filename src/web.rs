@@ -876,6 +876,9 @@ async fn hide_sessions(app: &App, mut body: Value) -> Reply {
 
 async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
     let fail = |status, message: &str| Err((status, message.to_string()));
+    if body["resume"] == true {
+        return resume_session(app, body).await;
+    }
     let tool = body["tool"].as_str().unwrap_or("claude");
     let Some(tool) = Tool::parse(tool) else {
         return fail(StatusCode::BAD_REQUEST, "Unknown program.");
@@ -904,6 +907,34 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
     };
     let start = Start::fresh(tool, prompt, cwd).map_err(not_started)?;
     app.terminals.start(start).await.map_err(not_started)
+}
+
+/// Only the id comes from the request: the program and the folder are those of the listed session.
+async fn resume_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
+    let fail = |status, message: &str| Err((status, message.to_string()));
+    let sessions = app.sessions().await;
+    let Some(known) = sessions.into_iter().find(|s| body["session"] == *s.id) else {
+        return fail(StatusCode::NOT_FOUND, "Unknown session.");
+    };
+    // Two programs would write to the same session.
+    if known.terminal.is_some_and(|t| t.exited.is_none()) {
+        return fail(StatusCode::CONFLICT, "That session already runs here.");
+    }
+    let Some(cwd) = known.cwd else {
+        let message = "The folder of that session no longer exists.";
+        return fail(StatusCode::CONFLICT, message);
+    };
+    let tool = known.source.and_then(Tool::parse).unwrap_or(Tool::Claude);
+    let start = known
+        .resume
+        .and_then(|_| Start::resume(tool, &known.id, cwd));
+    let Some(start) = start else {
+        return fail(StatusCode::CONFLICT, "That session cannot be resumed.");
+    };
+    app.terminals.start(start).await.map_err(|e| {
+        let message = format!("Could not start {}: {e}", tool.name());
+        (StatusCode::INTERNAL_SERVER_ERROR, message)
+    })
 }
 
 async fn named(app: &App, body: &Value) -> Option<Named> {
