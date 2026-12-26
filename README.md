@@ -148,10 +148,11 @@ In the list, a click on a session opens it in the app. The arrow of a row unfold
 - **Sub-agents** that work or wait. **"Stop"** beside one ends only that sub-agent.
 - **"Stop main chat"** interrupts the main chat while it works; in opencode this also ends its sub-agents. **"Close session"** ends the program. Each Stop and Close needs a second click.
 - **"Hide"** is on the rows without "Close session". It takes the session off this list and off the page, and deletes nothing. "Show hidden" on the page brings it back. A hidden session that needs you still tells you.
-- **Questions.** Choose one or more options, then click "Send answer".
+- **Questions.** Choose one or more options, or type your own answer, then click "Send answer".
 - **Permissions.** Read what the tool wants to do, then click "Deny", or "Allow once" and "Confirm allow". There is no "always". A request that is too long for the list can only be allowed in the app.
+- **Message.** A session in a terminal of the server has "Message" in its row: write a prompt and send it to give the session new work while it runs. Nothing is sent while a question or permission waits for that session, and a shell has none.
 
-This works for sessions that were started in the dashboard or with `dash`. Some prompts still need the terminal: those of Claude's sub-agents, plans, and answers that you type yourself. "Open in the app" brings you there.
+This works for sessions that were started in the dashboard or with `dash`. Some prompts still need the terminal: those of Claude's sub-agents and plans. "Open in the app" brings you there.
 
 With "Walk around" on, the cat takes a short walk now and then, on the screen that it is on. It is off at first. While a program fills that screen, the cat hides and the notifications wait. A full-screen program on another screen changes nothing.
 

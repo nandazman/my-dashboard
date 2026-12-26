@@ -3,6 +3,8 @@
 //!
 //! The browser would take the focus on a click. So its window lets the mouse through, and a second,
 //! clear window over the cards, the glass, takes the mouse without the focus and tells the page.
+//! A composer is the one exception: while it is open the browser takes the mouse and the keyboard,
+//! and on close the focus goes back to the window that had it.
 
 use std::{mem, ptr::null_mut, thread};
 
@@ -69,6 +71,16 @@ pub enum Page {
         ask: String,
         choice: Choice,
     },
+    /// The user sends a new message to the program in this terminal.
+    Message {
+        id: String,
+        terminal: String,
+        text: String,
+    },
+    /// A composer opens or closes. While one is open the page may take the keyboard.
+    Focus {
+        on: bool,
+    },
 }
 
 /// Only pages of the app itself can call this, and only the popup has a reason to.
@@ -98,6 +110,12 @@ pub struct Popup {
     queue: Vec<Value>,
     place: Place,
     zoom: f32,
+    /// A composer is open, so the browser takes the mouse and the keyboard.
+    focused: bool,
+    /// The window that had the focus before a composer opened.
+    before: HWND,
+    /// The last shape, to put the glass back after a composer closes.
+    rects: Vec<[f32; 4]>,
 }
 
 impl Popup {
@@ -111,6 +129,9 @@ impl Popup {
             queue: Vec::new(),
             place: Place::default(),
             zoom: 1.0,
+            focused: false,
+            before: null_mut(),
+            rects: Vec::new(),
         }
     }
 
@@ -242,7 +263,12 @@ impl Popup {
     }
 
     /// The glass covers the cards and the gaps between open toasts, nothing else.
-    pub fn shape(&self, rects: &[[f32; 4]]) {
+    pub fn shape(&mut self, rects: &[[f32; 4]]) {
+        self.rects = rects.to_vec();
+        // While a composer is open the browser takes the mouse itself, so the glass stays hidden.
+        if self.focused {
+            return;
+        }
         // SAFETY: the region belongs to Windows after SetWindowRgn. The parts are deleted here.
         unsafe {
             if rects.is_empty() {
@@ -263,9 +289,58 @@ impl Popup {
         }
     }
 
+    /// The window of the page, if it is open.
+    pub fn hwnd(&self) -> Option<HWND> {
+        match self.state {
+            State::Open(window) => Some(window as HWND),
+            _ => None,
+        }
+    }
+
+    /// A composer opens (on) or closes. While one is open the browser takes the mouse and the keyboard;
+    /// on close the focus goes back to the window that had it, if that is still the one in front.
+    pub fn focus(&mut self, on: bool) {
+        let Some(window) = self.hwnd() else {
+            return;
+        };
+        if on == self.focused {
+            return;
+        }
+        // SAFETY: plain calls on the window of the page, which lives on this thread.
+        unsafe {
+            let now = GetWindowLongPtrW(window, GWL_EXSTYLE);
+            let more = (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize;
+            if on {
+                self.before = GetForegroundWindow();
+                SetWindowLongPtrW(window, GWL_EXSTYLE, now & !more);
+                ShowWindow(self.glass, SW_HIDE);
+                SetForegroundWindow(window);
+            } else {
+                SetWindowLongPtrW(window, GWL_EXSTYLE, now | more);
+                // A click elsewhere has already moved the focus, so it is not taken back. The browser
+                // window can be in front through a child of its own, so compare the root.
+                let front = GetAncestor(GetForegroundWindow(), GA_ROOT);
+                if front == window && !self.before.is_null() && IsWindow(self.before) != 0 {
+                    SetForegroundWindow(self.before);
+                }
+                self.before = null_mut();
+            }
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+            SetWindowPos(window, null_mut(), 0, 0, 0, 0, flags);
+        }
+        self.focused = on;
+        if !on {
+            let rects = self.rects.clone();
+            self.shape(&rects);
+        }
+    }
+
     pub fn close(&mut self) {
         if self.state == State::Closed {
             return;
+        }
+        if self.focused {
+            self.focus(false);
         }
         let label = self.label();
         let made = !matches!(self.state, State::Opening { window: None, .. });

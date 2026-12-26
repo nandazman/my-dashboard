@@ -1,5 +1,5 @@
 //! The sprite on the desktop: a small window of its own, without a browser, on its own thread.
-//! It and the toasts never take the focus.
+//! It and the toasts never take the focus, except while a composer in the list is open.
 
 mod desk;
 mod pack;
@@ -753,6 +753,7 @@ impl Cat {
     fn shut(&mut self) {
         if self.panel.take().is_some() {
             self.popup.send(json!({ "do": "panel", "open": null }));
+            self.popup.focus(false);
             // SAFETY: the window belongs to this thread.
             unsafe { KillTimer(self.window, ASIDE) };
         }
@@ -778,9 +779,11 @@ impl Cat {
         };
         // Both, so that neither is left for the next look.
         if pressed(VK_LBUTTON) | pressed(VK_RBUTTON) {
-            // SAFETY: plain call.
+            // SAFETY: plain calls.
             let under = unsafe { WindowFromPoint(pointer().0) };
-            if under != self.window && under != self.glass {
+            let root = unsafe { GetAncestor(under, GA_ROOT) };
+            // While a composer is open the click lands in a child of the browser window.
+            if root != self.window && root != self.glass && self.popup.hwnd() != Some(root) {
                 self.shut();
             }
         }
@@ -912,6 +915,10 @@ impl Cat {
                 };
                 self.act("answer", act, id);
             }
+            Page::Message { id, terminal, text } => {
+                self.act("message", Act::Message { terminal, text }, id);
+            }
+            Page::Focus { on } => self.popup.focus(on),
         }
     }
 

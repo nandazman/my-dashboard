@@ -20,6 +20,15 @@ const TITLE = { permission: 'Needs permission', answer: 'Needs your answer', fin
 const asks = (kind) => kind === 'permission' || kind === 'answer';
 const label = (source) => Object.assign(el('span', 'src', source), { translate: false });
 
+// How many composers are open. While any is, the popup takes the keyboard (popup.rs); the last to
+// close gives it back. A panel that closes resets this without a message: the app already gave it back.
+let typing = 0;
+const setTyping = (n, tell = true) => {
+  const was = typing > 0;
+  typing = Math.max(0, n);
+  if (tell && (typing > 0) !== was) send({ do: 'focus', on: typing > 0 });
+};
+
 const root = document.documentElement, toastBox = $('#toasts'), list = $('#list'), menu = $('#menu');
 let toasts = [], fan = false, away = false;
 const less = matchMedia('(prefers-reduced-motion: reduce)');
@@ -202,9 +211,25 @@ const PROMPTS = {
   },
   question(p, answer, open) {
     const box = el('li', 'prompt'), acts = el('div', 'acts'), picked = p.questions.map(() => new Set());
-    const ok = button('btn main', 'sprite-send-answer', () => answer(picked.map((set) => [...set].sort((a, b) => a - b))), 'Send answer');
+    const typed = p.questions.map(() => false), areas = [], toggles = [];
+    const ok = button('btn main', 'sprite-send-answer', () => answer(picked.map((set, i) => typed[i] ? areas[i].value : [...set].sort((a, b) => a - b))), 'Send answer');
+    const ready = () => picked.every((set, i) => typed[i] ? areas[i].value.trim() : set.size);
+    // The one place where the popup takes the keyboard: a text of the user's own.
+    const setText = (i, on) => {
+      if (typed[i] === on) return;
+      typed[i] = on;
+      const part = box.children[i];
+      for (const n of part.querySelectorAll('.pick')) n.hidden = on;
+      areas[i].hidden = !on;
+      toggles[i].ariaExpanded = on;
+      put(toggles[i], on ? 'Choose an option' : 'Type your own answer');
+      if (on) { picked[i].clear(); for (const n of part.querySelectorAll('.pick')) n.ariaChecked = false; setTyping(typing + 1); areas[i].focus(); }
+      else { areas[i].value = ''; setTyping(typing - 1); }
+      box.wait(false);
+      changed();
+    };
     p.questions.forEach((q, i) => {
-      const part = el('div', 'question'), head = el('p', 'q', q.question);
+      const part = el('div', 'question'), head = el('p', 'q', q.question), opts = el('div', 'options');
       part.role = q.multiSelect ? 'group' : 'radiogroup';
       part.ariaLabel = q.question;
       const options = q.options.map((o, k) => {
@@ -222,17 +247,31 @@ const PROMPTS = {
         b.append(tick, el('span', 'n', o.label));
         if (o.description) b.append(el('span', 'd', o.description));
         if (o.preview) b.append(el('span', 'preview', o.preview));
+        opts.append(b);
         return b;
       });
-      part.append(el('p', 'k', [q.header, q.multiSelect && 'choose one or more'].filter(Boolean).join(' · ')), head, ...options);
+      const area = el('textarea', 'answer-text');
+      Object.assign(area, { rows: 2, hidden: true, maxLength: 12000, autocomplete: 'off' });
+      area.ariaLabel = q.question;
+      area.dataset.testId = 'sprite-answer-text';
+      area.oninput = () => box.wait(false);
+      area.onkeydown = (e) => { if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); setText(i, false); } };
+      areas.push(area);
+      const toggle = button('btn small', 'sprite-type-answer', () => setText(i, !typed[i]), 'Type your own answer');
+      toggle.ariaExpanded = false;
+      toggles.push(toggle);
+      part.append(el('p', 'k', [q.header, q.multiSelect && 'choose one or more'].filter(Boolean).join(' · ')), head, opts, area, toggle);
       box.append(part);
     });
     acts.append(ok, open);
     box.append(acts);
-    box.reset = box.fit = () => {};
+    box.fit = () => {};
+    box.reset = () => { for (let i = 0; i < typed.length; i++) setText(i, false); };
     box.wait = (on) => {
       for (const b of box.querySelectorAll('.pick')) b.disabled = on;
-      ok.disabled = on || picked.some((set) => !set.size);
+      for (const a of areas) a.disabled = on;
+      for (const t of toggles) t.disabled = on;
+      ok.disabled = on || !ready();
       put(ok, on ? 'Answering…' : 'Send answer');
     };
     box.wait(false);
@@ -254,6 +293,36 @@ function card() {
   // Without the question of the others: nothing ends, and the page shows it again.
   li.forget = button('btn', 'sprite-hide-session', () => { li.forget.wait(true); tell({ do: 'forget', id: now.id }); }, 'Hide');
   li.forget.wait = (on) => { li.forget.disabled = on; };
+  // A new message to the program: the second place where the popup takes the keyboard.
+  const messageBtn = button('btn', 'sprite-message', () => li.message.toggle(), 'Message');
+  messageBtn.ariaExpanded = false;
+  const composer = el('div', 'composer'), mArea = el('textarea', 'message-text'), mActs = el('div', 'acts');
+  Object.assign(mArea, { rows: 2, maxLength: 12000, autocomplete: 'off', placeholder: 'Message this session…' });
+  mArea.ariaLabel = 'Message';
+  mArea.dataset.testId = 'sprite-message-text';
+  const mSend = button('btn main', 'sprite-send-message', () => {
+    const text = mArea.value;
+    if (!text.trim()) return;
+    composer.wait(true);
+    tell({ do: 'message', id: now.id, terminal: now.close.terminal, text });
+    changed();
+  }, 'Send');
+  const mCancel = button('btn', 'sprite-message-cancel', () => li.message.close(), 'Cancel');
+  mArea.onkeydown = (e) => {
+    if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); li.message.close(); }
+    else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); mSend.click(); }
+  };
+  mActs.append(mSend, mCancel);
+  composer.append(mArea, mActs);
+  composer.hidden = true;
+  composer.wait = (on) => { mArea.disabled = on; mSend.disabled = on; mCancel.disabled = on; put(mSend, on ? 'Sending…' : 'Send'); };
+  composer.close = () => { if (composer.hidden) return; composer.hidden = true; messageBtn.ariaExpanded = false; mArea.value = ''; composer.wait(false); setTyping(typing - 1); changed(); };
+  composer.toggle = () => {
+    if (composer.hidden) { composer.hidden = false; messageBtn.ariaExpanded = true; setTyping(typing + 1); mArea.focus(); changed(); }
+    else composer.close();
+  };
+  composer.reset = () => composer.close();
+  li.message = composer;
   const openIt = () => button('btn', 'sprite-open-in-app', () => send({ do: 'open', id: now.id }), 'Open in the app');
   const makePrompt = (p) => {
     const box = PROMPTS[p.kind](p, (choice) => { box.wait(true); tell({ do: 'answer', id: now.id, terminal: now.close.terminal, ask: p.id, choice }); changed(); }, openIt());
@@ -265,8 +334,8 @@ function card() {
   b.append(el('span', 'slot'), el('span', 't'), src, sub);
   fold.append(icon('fold'));
   subs.ariaLabel = 'Sub-agents';
-  acts.append(li.stop, li.close, li.forget); inside.append(prompts, alone, subs, acts); li.append(b, fold, inside);
-  li.fold = (on) => { inside.hidden = !on; fold.ariaExpanded = on; li.classList.toggle('on', on); for (const n of [li.stop, li.close, ...prompts.children]) n.reset(); for (const one of subs.children) one.stop.reset(); };
+  acts.append(li.stop, li.close, li.forget, messageBtn); inside.append(prompts, alone, subs, acts, composer); li.append(b, fold, inside);
+  li.fold = (on) => { inside.hidden = !on; fold.ariaExpanded = on; li.classList.toggle('on', on); for (const n of [li.stop, li.close, li.message, ...prompts.children]) n.reset(); for (const one of subs.children) one.stop.reset(); };
   li.stopOf = (agent) => (agent ? [...subs.children].find((one) => one.dataset.key === agent)?.stop : li.stop);
   li.prompts = () => [...prompts.children];
   li.fold(false);
@@ -292,6 +361,8 @@ function card() {
     li.stop.update(s.stop, 'Stop the main chat');
     li.close.update(!!s.close, 'Close session', s.close ? WHAT_CLOSES(s.close) : '');
     li.forget.hidden = !!s.close; li.forget.ariaLabel = `Hide: ${s.session}`;
+    messageBtn.hidden = !s.close; messageBtn.ariaLabel = `Message: ${s.session}`;
+    if (!s.close) composer.close();
     const asked = s.close ? s.asks.filter((p) => Object.hasOwn(PROMPTS, p.kind)) : [];
     sync(prompts, asked, (p) => p.id, makePrompt, () => {});
     prompts.hidden = !asked.length;
@@ -323,6 +394,8 @@ function changed() {
   for (const li of cards()) for (const box of li.prompts()) box.fit(room);
   let other = false;
   for (const b of list.querySelectorAll('button')) {
+    // A hidden button cannot be clicked, so it must not start the settle time again.
+    if (!b.offsetParent) continue;
     let x = 0, y = -$('ul', list).scrollTop;
     for (let n = b; n; n = n.offsetParent) { x += n.offsetLeft; y += n.offsetTop; }
     if (b.spot !== `${x},${y}`) { b.spot = `${x},${y}`; other = true; }
@@ -405,9 +478,11 @@ const DO = {
   did({ what, id, agent, ok, message }) {
     const li = cards().find((n) => n.dataset.key === id);
     if (what === 'stop') li?.stopOf(agent)?.wait(false);
+    else if (what === 'message') { li?.message.wait(false); if (ok) li?.message.close(); }
     else if (what !== 'answer') li?.[what].wait(false);
-    // An answer that was taken leaves with the next reading.
-    else if (!ok) li?.prompts().forEach((box) => box.wait(false));
+    // An answer that was taken leaves with the next reading; its composer closes at once.
+    else if (ok) li?.prompts().forEach((box) => box.reset());
+    else li?.prompts().forEach((box) => box.wait(false));
     said(ok || what !== 'close' ? message : `Not closed. ${message}`, li ? $('.t', li).textContent : '');
     changed();
   },
@@ -415,7 +490,12 @@ const DO = {
   panel({ open: name }) {
     if (name) for (const t of [...toasts]) drop(t);
     const was = !list.classList.contains('off');
-    if (was && name !== 'list') read = true;
+    if (was && name !== 'list') {
+      read = true;
+      // The app gave the focus back when it closed the list; the composers only fold here.
+      setTyping(0, false);
+      for (const li of cards()) { li.message.reset(); for (const box of li.prompts()) box.reset(); }
+    }
     if (!was && name === 'list') { 
       // What can be answered here is open at once.
       for (const li of cards()) li.fold(li.prompts().length > 0);
@@ -434,4 +514,14 @@ const DO = {
   pointer,
 };
 window.popup = (message) => DO[message.do](message);
+// When the window takes the focus for a composer, the text box that is open gets the keyboard.
+window.addEventListener('focus', () => {
+  const area = [...document.querySelectorAll('.answer-text, .message-text')].find((n) => n.offsetParent && !n.disabled);
+  area?.focus();
+});
+// Esc closes a composer wherever the focus is in the popup, and gives the focus back.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || e.isComposing || typing === 0) return;
+  for (const li of cards()) { li.message.close(); for (const box of li.prompts()) box.reset(); }
+});
 send({ do: 'ready' });

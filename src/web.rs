@@ -129,6 +129,7 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
         .route("/api/stop", any(post_stop))
         .route("/api/close-session", any(post_close))
         .route("/api/answer", any(post_answer))
+        .route("/api/message", any(post_message))
         .route("/api/hide", any(post_hide))
         .route(asks::HOOK_PATH, post(hold_prompt))
         .route("/api/open-folder", any(post_folder))
@@ -781,9 +782,54 @@ async fn answer_prompt(app: &App, body: Value) -> Reply {
             (StatusCode::CONFLICT, message.into())
         }
         Ok(Err(Refused::Choice)) => {
-            let message = "Nothing sent: choose an answer for each question.";
+            let message = "Nothing sent: choose or write an answer for each question.";
             (StatusCode::BAD_REQUEST, message.into())
         }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn post_message(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    answer(match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => send_message(&app, body).await,
+        Err(refused) => refused,
+    })
+}
+
+/// Sends a new message to the program in a terminal of this server. Nothing is sent while a prompt waits.
+async fn send_message(app: &App, body: Value) -> Reply {
+    let terminal = body["terminal"].as_str().unwrap_or("");
+    let Some(terminal) = app.terminals.running(terminal) else {
+        let message = "That session does not run in this app.";
+        return (StatusCode::NOT_FOUND, message.into());
+    };
+    let text = body["text"].as_str().unwrap_or("");
+    if js::trim(text).is_empty() {
+        return (StatusCode::BAD_REQUEST, "Write a message first.".into());
+    }
+    if text.encode_utf16().count() > asks::MAX_TEXT {
+        let message = format!("The message is over {} characters.", asks::MAX_TEXT);
+        return (StatusCode::PAYLOAD_TOO_LARGE, message);
+    }
+    // A control character could end the paste early or press a key of its own.
+    if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        let message = "The message has a character that cannot be sent.";
+        return (StatusCode::BAD_REQUEST, message.into());
+    }
+    if terminal.tool == Tool::Claude {
+        terminal.asks.settle(&*app.live.fresh().await);
+    }
+    let text = text.to_string();
+    // On its own, so that a page that goes away does not leave it half sent.
+    let work = tokio::spawn(async move { terminal.message(&text).await });
+    match work.await {
+        Ok(Ok(())) => (StatusCode::OK, "Sent.".into()),
+        Ok(Err(why)) => (StatusCode::CONFLICT, why.to_string()),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
