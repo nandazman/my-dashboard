@@ -1,5 +1,8 @@
 # Build output
 target/
+/target-live/
+/app/target-swap/
+/swap/
 /app/gen/
 
 # Test runs: logs, session text and screenshots of a real desktop
@@ -18,3 +21,6 @@ target/
 .env
 .env.*
 *.log
+
+# Links made by skill sync. Holds user paths: never commit.
+/sync-links.json

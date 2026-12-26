@@ -254,7 +254,7 @@ MIT, see [LICENSE](LICENSE). xterm.js in `static/vendor` and Microsoft's ConPTY 
     target/release/agent-dashboard-rs --link    # a new login link
     cargo test
 
-The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConsole.exe` (from [vendor/conpty](vendor/conpty/README.md)) beside it: the build puts them there. Without exactly those files no terminal starts. `restart.ps1` ends the app, the server and all sessions, and starts the app in `app/target/release` again. The desktop app has its own commands in [app/README.md](app/README.md). The idea of a UI without a browser is on hold: [docs/native-ui.md](docs/native-ui.md).
+The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConsole.exe` (from [vendor/conpty](vendor/conpty/README.md)) beside it: the build puts them there. Without exactly those files no terminal starts. `restart.ps1` ends the app, the server and all sessions, builds both release builds, and starts the app in `app/target/release` again. The desktop app has its own commands in [app/README.md](app/README.md). The idea of a UI without a browser is on hold: [docs/native-ui.md](docs/native-ui.md).
 
 ## Sessions in the app
 
