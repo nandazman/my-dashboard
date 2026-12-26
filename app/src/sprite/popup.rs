@@ -48,14 +48,19 @@ pub enum Page {
         on: bool,
     },
     Hide,
-    /// The user confirmed that the main chat of this session stops.
+    /// The user confirmed that the main chat of this session stops, or only this sub-agent.
     Stop {
         id: String,
+        agent: Option<String>,
     },
     /// The same for the end of this session, in this terminal.
     Close {
         id: String,
         terminal: String,
+    },
+    /// The user takes this session off the list.
+    Forget {
+        id: String,
     },
     /// The user chose an answer to a prompt, and confirmed it if it allows something.
     Answer {

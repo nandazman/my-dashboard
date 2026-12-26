@@ -12,7 +12,7 @@ Build the server first, in the parent folder: `cargo build --release`.
 
 - The server is a separate program. The app starts it without a console window if nothing listens on its port, and starts it again if it stops while the app runs. Quitting the app leaves it running: end `agent-dashboard-rs.exe` in Task Manager, after quitting the app.
 - The server program is `agent-dashboard-rs.exe` beside the app, else `../target/release` of the folder the app was built in. `AGENT_DASHBOARD_SERVER` replaces that path and `AGENT_DASHBOARD_PORT` the port (4890). To move the app, keep `agent-dashboard-app.exe`, `agent-dashboard-rs.exe`, `conpty.dll` and `OpenConsole.exe` in one folder.
-- Login: the app runs `agent-dashboard-rs --link` and opens that link, once for the window, once for its own reads and once for each stop, close or answer.
+- Login: the app runs `agent-dashboard-rs --link` and opens that link, once for the window, once for its own reads and once for each stop, close, hide or answer.
 - Closing the window destroys it and its WebView; the app stays in the tray. Click the icon to open it again. A second start does the same.
 - Tray menu: Open dashboard, Show sprite, Start at login (off by default), Quit. Start at login writes `Agent Dashboard` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, with `--hidden`, which starts without a window.
 - Links to other addresses open in the default browser. The pages cannot call the app.
@@ -23,15 +23,15 @@ A calico cat on the desktop, in `src/sprite/`. It sleeps when nothing runs, type
 
 - Notifications come out of it as toasts, up to three at a time. A finished one leaves after 8 seconds, a question stays until you click it, close it, or answer it somewhere else.
 - Click: the active sessions. Right click: stay on top, mute, walk around, size, hide. A click on a toast or a row opens the app on that session. Drag it anywhere.
-- The arrow of a row unfolds its sub-agents that work or wait, and two buttons, by the rules of the page: "Stop" interrupts the main chat while it works and does not wait for you, "Close session" ends the program. Both ask a second time, and show what the server says below the list. Only a session in a terminal of the server has them. A click within 0.6 seconds after something in the list appeared or moved does nothing.
+- The arrow of a row unfolds its sub-agents that work or wait, each with "Stop", and two buttons, by the rules of the page: "Stop main chat" interrupts the main chat while it works and does not wait for you, "Close session" ends the program. All ask a second time, and show what the server says below the list. Only a session in a terminal of the server has them. Every row without "Close session" has "Hide", which takes the session off the list and off the page. It deletes nothing, and "Show hidden" on the page brings the session back. A click within 0.6 seconds after something in the list appeared or moved does nothing.
 - What a session in a terminal of the server asks can be answered in the list, where its row is open at once. A question: choose, then "Send answer". A permission: "Deny", or "Allow once" and a second click. It shows the whole input of the tool, with hidden characters written out. If that does not fit in the list, or a part of it is out of view, it cannot be allowed there. There is no "always". Only the numbers of the options are sent, and the server takes one answer to each prompt. A toast only opens the app.
 - Not all prompts can be answered there: those of Claude's sub-agents, plans and free text need the terminal, and "Open in the app" leads to it.
 - Hidden, Windows shows the notifications again. Muted, nobody does, also while it is hidden.
 - While a program fills the screen that the cat is on, everything hides and notifications wait. After it, those that are still true show. On another screen it changes nothing: the cat stays, and toasts open next to it. It looks once a second.
-- "Walk around" is off at first. With it on, the cat walks a little to the left or right every 15 to 60 seconds, inside the screen that it is on and off the taskbar, never to another screen. Drag it to another one and it walks there. It stays put while a session needs you, a toast, the list or the menu is open, the mouse is on it, and if Windows is set to show no animations.
+- "Walk around" is off at first. With it on, the cat walks a little in any direction (left, right, up, down or diagonal) every 15 to 60 seconds, inside the screen that it is on and off the taskbar, never to another screen. Drag it to another one and it walks there. It stays put while a session needs you, a toast, the list or the menu is open, the mouse is on it, and if Windows is set to show no animations.
 - It and the toasts never take the focus. A click in a browser window would, so that window lets the mouse through, and a clear window over the cards passes the mouse on (`src/sprite/popup.rs`).
 - The cat is a small window without a browser. The browser is only there while a toast, the list or the menu is open, and 5 seconds after.
-- The count can differ from the page: the app does not know which sessions you hid in the page or opened in another browser, and forgets what had finished when it quits.
+- The count can differ from the page: the app does not know which sessions you opened in another browser, and forgets what had finished when it quits.
 - `sprite.json` in `%LOCALAPPDATA%\local.agent-dashboard.desktop` keeps the place, on top, mute, walk, size and hidden. The place after a walk is only written with the next change of these or drag.
 
 ### Another character
@@ -49,8 +49,8 @@ The app reads `GET /api/runs` every 10 seconds (`src/watch.rs`):
 
 - "Needs your answer" and "Needs permission": once when a session or a sub-agent starts to wait.
 - "Finished": the main chat and all sub-agents stopped, in two reads in a row, so it comes 10 to 20 seconds late. For opencode: "active" became "idle". A turn that you interrupt also counts. A turn that starts and ends between two reads does not.
-- It also reads at once after a stop, a close or an answer from the sprite.
-- Nothing for what was already waiting or finished when the app started. Sessions hidden on the page still notify.
+- It also reads at once after a stop, a close, a hide or an answer from the sprite.
+- Nothing for what was already waiting or finished when the app started. Hidden sessions still notify. While the list is open, Windows shows that, because the list does not have them.
 
 They come from the sprite, or from Windows while it is hidden. A click opens the window on that session. Windows needs a known app id for notifications, so each start writes `HKCU\Software\Classes\AppUserModelId\local.agent-dashboard.desktop`, and an icon in `%LOCALAPPDATA%\local.agent-dashboard.desktop`, where the WebView also keeps its data.
 

@@ -193,6 +193,7 @@ fn row(
         stop: false,
         close: None,
         asks: vec![],
+        hidden: false,
     }
 }
 
@@ -514,7 +515,7 @@ fn stops(l: &mut Lab, acts: &Mutex<Vec<Act>>) {
     let sent = acts.lock().unwrap().clone();
     l.check(
         "the second one stops",
-        sent == [Act::Stop("s1".into())],
+        sent == [Act::Stop("s1".into(), None)],
         sent,
     );
     let said = |l: &Lab, text: &str| {
@@ -522,6 +523,23 @@ fn stops(l: &mut Lab, acts: &Mutex<Vec<Act>>) {
         until(|| l.ask(script) == json!(text)).is_some()
     };
     let stopped = said(l, "Stopped.");
+    wait(800);
+    // Only the second sub-agent.
+    l.click(".subs li:nth-child(2) [data-test-id=sprite-stop-agent]");
+    shown(l, "[data-test-id=sprite-stop-agent-confirm]");
+    wait(800);
+    l.picture("window-list-stop-agent.png", l.popup_window());
+    l.click(".subs li:nth-child(2) [data-test-id=sprite-stop-agent-confirm]");
+    let refused = said(l, "Nothing sent.");
+    let sent = acts.lock().unwrap().last().cloned();
+    l.check(
+        "a sub-agent stops alone, and a refusal gives its button back",
+        refused
+            && sent == Some(Act::Stop("s1".into(), Some("2".into())))
+            && l.ask("[...document.querySelectorAll('[data-test-id=sprite-stop-agent]')].every(n => !n.disabled && n.textContent === 'Stop')")
+                == json!(true),
+        sent,
+    );
     wait(800);
     l.click("[data-test-id=sprite-close-session]");
     shown(l, "[data-test-id=sprite-close-session-confirm]");
@@ -536,6 +554,28 @@ fn stops(l: &mut Lab, acts: &Mutex<Vec<Act>>) {
         stopped && refused && sent.last() == Some(&Act::Close("t1".into())),
         sent,
     );
+    // A row without "Close session" can be hidden, with one click.
+    l.click("li:nth-child(1) > .fold");
+    shown(l, "[data-test-id=sprite-hide-session]");
+    wait(800);
+    l.click("li:nth-child(1) [data-test-id=sprite-hide-session]");
+    let hid = said(l, "Hidden.");
+    let sent = acts.lock().unwrap().clone();
+    l.check(
+        "a row without a close button can be hidden",
+        hid && sent.last() == Some(&Act::Hide("s2".into())),
+        sent,
+    );
+    let mut gone = other.clone();
+    gone.hidden = true;
+    send(l, &[&gone, &busy]);
+    let one = "document.querySelector('#list h2').textContent";
+    l.check(
+        "then the list does not have it",
+        until(|| l.ask(one) == json!("Active now (1)")).is_some(),
+        l.ask(one),
+    );
+    l.picture("window-list-hidden.png", l.popup_window());
     // A permission and a question that the program asks.
     let mut may = row(
         "s3",
@@ -639,8 +679,8 @@ fn walks(l: &mut Lab, first: Area) {
     l.picture("window-walking.png", window);
     let on_the_way = l.corner();
     l.check(
-        "level, and without the focus",
-        from.is_some_and(|f| f.1 == on_the_way.1 && f.0 != on_the_way.0) && l.focus_kept().0,
+        "it moves, and without the focus",
+        from.is_some_and(|f| f != on_the_way) && l.focus_kept().0,
         (from, on_the_way, l.focus_kept().1),
     );
     *MOUSE.lock().unwrap() = Some((on_the_way.0 + 48, on_the_way.1 + 48, false));
@@ -694,7 +734,10 @@ fn walks(l: &mut Lab, first: Area) {
         let (mut inside, mut last, mut since) = (true, l.corner(), Instant::now());
         while since.elapsed() < Duration::from_millis(500) {
             let now = l.corner();
-            inside &= now.0 >= second.left && now.0 + 96 <= second.right;
+            inside &= now.0 >= second.left
+                && now.0 + 96 <= second.right
+                && now.1 >= second.top
+                && now.1 + 96 <= second.bottom;
             if now != last {
                 (last, since) = (now, Instant::now());
             }
@@ -836,8 +879,10 @@ fn script(app: AppHandle, data: PathBuf) {
                 thread::spawn(move || {
                     wait(600);
                     done(match act {
-                        Act::Stop(_) => Ok("Stopped.".into()),
+                        Act::Stop(_, None) => Ok("Stopped.".into()),
+                        Act::Stop(..) => Err("Nothing sent.".into()),
                         Act::Close(_) => Err("It did not end.".into()),
+                        Act::Hide(_) => Ok("Hidden.".into()),
                         Act::Answer { .. } => Err("Nothing sent.".into()),
                     });
                 });

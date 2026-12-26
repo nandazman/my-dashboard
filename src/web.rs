@@ -20,8 +20,9 @@ use serde_json::{Value, json};
 
 use crate::{
     asks::{self, Refused},
-    auth::{Access, same},
+    auth::{self, Access, same},
     files,
+    hidden::Hidden,
     history::Ask,
     js,
     live::LiveReader,
@@ -51,6 +52,7 @@ pub struct Sessions {
     /// The References list last sent for each session, so that a place in it means what the page shows.
     lists: Mutex<Vec<(String, Arc<List>)>>,
     histories: Mutex<Histories>,
+    hidden: Mutex<Hidden>,
 }
 
 type App = Arc<Sessions>;
@@ -75,6 +77,7 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
         opencode: Mutex::new(Opencode::new(db)),
         lists: Mutex::default(),
         histories: Mutex::default(),
+        hidden: Mutex::new(Hidden::load(auth::folder().join("hidden-sessions.json"))),
     });
     let asset = |content_type: &'static str, body: &'static str| {
         get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) })
@@ -126,6 +129,7 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
         .route("/api/stop", any(post_stop))
         .route("/api/close-session", any(post_close))
         .route("/api/answer", any(post_answer))
+        .route("/api/hide", any(post_hide))
         .route(asks::HOOK_PATH, post(hold_prompt))
         .route("/api/open-folder", any(post_folder))
         .route("/api/open-file", any(post_file))
@@ -408,6 +412,12 @@ async fn runs(State(app): State<App>) -> Response {
     }
     let mut sessions = app.sessions().await;
     sessions.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+    {
+        let hidden = app.hidden.lock().unwrap_or_else(|e| e.into_inner());
+        for session in &mut sessions {
+            session.hidden = hidden.has(&session.id);
+        }
+    }
     Json(Body { sessions }).into_response()
 }
 
@@ -775,6 +785,46 @@ async fn answer_prompt(app: &App, body: Value) -> Reply {
             (StatusCode::BAD_REQUEST, message.into())
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn post_hide(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    answer(match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => hide_sessions(&app, body).await,
+        Err(refused) => refused,
+    })
+}
+
+/// Takes sessions off the lists of the page and the sprite, or puts them back.
+async fn hide_sessions(app: &App, mut body: Value) -> Reply {
+    let ids = serde_json::from_value::<Vec<String>>(body["sessions"].take());
+    let (Ok(ids), Some(hidden)) = (ids, body["hidden"].as_bool()) else {
+        return (StatusCode::BAD_REQUEST, "Name the sessions.".into());
+    };
+    let app = app.clone();
+    let save = move || {
+        let mut known = app.hidden.lock().unwrap_or_else(|e| e.into_inner());
+        known.set(ids, hidden)
+    };
+    match blocking(save).await {
+        Some(Ok(())) if hidden => {
+            let message = "Hidden. To get it back, use “Show hidden” on the Sessions page.";
+            (StatusCode::OK, message.into())
+        }
+        Some(Ok(())) => (StatusCode::OK, "Back in the list.".into()),
+        Some(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("The list of hidden sessions could not be saved: {e}"),
+        ),
+        None => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The list of hidden sessions could not be saved.".into(),
+        ),
     }
 }
 

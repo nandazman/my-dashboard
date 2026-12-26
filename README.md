@@ -25,7 +25,7 @@ Type all commands in PowerShell, not in cmd. They install the app in `my-dashboa
 | Rust | 1.88 or newer, MSVC. Tested with 1.101 | `winget install --id Rustlang.Rustup` |
 | Microsoft C++ Build Tools | Tested with 2022 | The command below |
 | WebView2 | Any. Part of Windows 10 (1803 and later) and 11 | [Download](https://developer.microsoft.com/microsoft-edge/webview2/), only if it is missing |
-| Claude Code, opencode or both | Tested with Claude Code 2.1.358 and opencode 1.19.5 | Step 2 |
+| Claude Code, opencode or both | Tested with Claude Code 2.1.358 and opencode 2.6.7. opencode 1 does not work | Step 2 |
 
 The C++ Build Tools, with the "Desktop development with C++" workload. This is a large download and asks for administrator rights:
 
@@ -47,7 +47,7 @@ One of them is enough.
 
 ```powershell
 irm https://claude.ai/install.ps1 | iex              # Claude Code
-bun install -g --trust opencode-ai@1.19.5            # opencode, needs Bun: https://bun.sh
+bun install -g --trust @opencode/cli@2.6.7           # opencode, needs Bun: https://bun.sh
 ```
 
 Open a new PowerShell and check where they are:
@@ -59,7 +59,7 @@ where.exe opencode
 
 At least one line for each program that you use must end in `.exe`. The dashboard cannot start the `.cmd` files that npm makes.
 
-Start the program once by itself and log in: run `claude` and follow the browser, or run `opencode auth login`. opencode 2 (`@opencode/cli`) has not been tested with the dashboard.
+Start the program once by itself and log in: run `claude` and follow the browser, or run `opencode auth login`.
 
 ### 3. Get the code
 
@@ -128,7 +128,7 @@ If PowerShell then says that running scripts is disabled, run `Set-ExecutionPoli
 
 ## Everyday use
 
-**The page.** "Active now" on the left has the sessions that run or need you. Click one to open it. In a session that was started in the dashboard or with `dash` you type in the terminal, and you can stop it or close it. Other sessions are view only. "Skills" lists the skills of your agents. The "?" button shows the keys.
+**The page.** "Active now" on the left has the sessions that run or need you. Click one to open it: its sub-agents that work or wait unfold below it, and the arrow folds them. In a session that was started in the dashboard or with `dash` you type in the terminal, and you can stop it or close it. Other sessions are view only. "Skills" lists the skills of your agents. The "?" button shows the keys.
 
 **The cat.**
 
@@ -145,8 +145,9 @@ If PowerShell then says that running scripts is disabled, run `Set-ExecutionPoli
 
 In the list, a click on a session opens it in the app. The arrow of a row unfolds it:
 
-- **Sub-agents** that work or wait.
-- **"Stop"** interrupts the main chat while it works. **"Close session"** ends the program. Both need a second click.
+- **Sub-agents** that work or wait. **"Stop"** beside one ends only that sub-agent.
+- **"Stop main chat"** interrupts the main chat while it works; in opencode this also ends its sub-agents. **"Close session"** ends the program. Each Stop and Close needs a second click.
+- **"Hide"** is on the rows without "Close session". It takes the session off this list and off the page, and deletes nothing. "Show hidden" on the page brings it back. A hidden session that needs you still tells you.
 - **Questions.** Choose one or more options, then click "Send answer".
 - **Permissions.** Read what the tool wants to do, then click "Deny", or "Allow once" and "Confirm allow". There is no "always". A request that is too long for the list can only be allowed in the app.
 
@@ -220,6 +221,7 @@ Claude Code, opencode and their session history stay.
 | No terminal starts, and the message names `conpty.dll` or `OpenConsole.exe` | Both must be beside `agent-dashboard-rs.exe`, unchanged. Run `cargo clean`, then step 4 again |
 | `dash` says "no dashboard answers on port 4890" | The server does not run. The program then runs without the dashboard. Start the app first |
 | A session cannot be stopped or replied to | It was started outside the dashboard. Start it with `dash` next time |
+| `opencode` or `claude` stops working after it was updated | The profile functions of step 6 start it through the running server. Run `opencode.cmd` or `claude.exe` to start it without the dashboard, then do [Update](#update) |
 | No notifications | Right-click the cat: "Mute notifications" must be off. A program that fills the screen that the cat is on holds them back |
 | `login-secret` "is damaged" | Delete `%LOCALAPPDATA%\agent-dashboard\login-secret` and start again. Browsers then need a new link |
 
@@ -234,6 +236,7 @@ Before you use `dash` or `--link` in a terminal, run `$env:PORT = 4891` in it.
 ## What it reads and keeps
 
 - It reads the logs of Claude Code in `%USERPROFILE%\.claude` and the database of opencode in `%USERPROFILE%\.local\share\opencode`. These hold your prompts, answers and file paths.
+- In the database of opencode it changes one thing: it removes the marks for unfinished work of the sessions that it runs, see [Sessions in the app](#sessions-in-the-app).
 - It keeps the login secret in `%LOCALAPPDATA%\agent-dashboard`, which only your Windows user can read. The app keeps its settings and browser data in `%LOCALAPPDATA%\local.agent-dashboard.desktop`.
 - A browser needs a login link, also on this PC.
 
@@ -258,7 +261,7 @@ The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConso
 - At most 16 run at once. One that ended stays for 10 minutes. Stopping the server ends all of them.
 - A terminal has one size: that of the client that typed or changed its own size last. While `dash` shows it, it keeps the size of that terminal, and pages shrink their text to fit.
 - You type in the terminal itself. In a narrow window there is a reply box: Enter sends, Shift+Enter starts a new line. F6 leaves the terminal.
-- Stop, with one confirm click, is on the card of each running sub-agent and in the row of a session whose main chat works. opencode has an address for that. For Claude the server presses the keys in the terminal, and only when the screen shows its prompt and names the sub-agent. Otherwise it sends nothing and says why. A new version of Claude Code can look different: then Stop refuses, see `src/stop.rs`.
+- Stop, with one confirm click, is on the card of each running sub-agent and in the row of a session whose main chat works. opencode has an address for that; there, Stop in the row also ends the sub-agents. For Claude the server presses the keys in the terminal, and only when the screen shows its prompt and names the sub-agent. Otherwise it sends nothing and says why. A new version of Claude Code can look different: then Stop refuses, see `src/stop.rs`.
 - A click on a sub-agent, also one of opencode, opens a side panel with its brief, report, tokens and references: the files, screenshots and local addresses that it wrote or named. They are the rows of the References view, for this sub-agent only. An image opens in a dialog that fits the window.
 - A preview opens for a file that the session wrote with a tool. A file that is only named in a text opens if it is in the folder of the session or the temporary folder. An image also opens if it is in a folder in which the session wrote, or in the git repository of such a file. A drive, or a folder that holds your user profile, does not open as a whole. Files with keys or passwords have no preview.
 - The panel also has the history of the sub-agent: every tool call and message, newest first, 10 at a time, live while it runs. A click on a step shows its input and output, up to 4,000 characters each. The history of the main chat is in References, closed until you open it. Keys, passwords and login links that look like one are hidden; a secret of another form is not recognised.
@@ -266,20 +269,12 @@ The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConso
 - The maximum of a Claude model comes from a table in `src/meter.rs`, made from Anthropic's documentation: a new model needs a new line there, and shows "maximum unknown" until then. So do Opus 4.6 and Sonnet 4.6 up to 200k, as their log does not tell 200k from 1M. Claude Code can compact earlier than the maximum, by default near 400k for a model with 1M, and holds 200k with `CLAUDE_CODE_DISABLE_1M_CONTEXT`; the log says neither. For opencode it comes from its model list and your own config, not from the config of a project.
 - For opencode the references hold what its write, edit and patch tools wrote, screenshots of commands that ended well, and what the answers name. Files that a shell command changed in another way are not known.
 - Close session, with one confirm click, ends Claude or opencode and everything it started. The history stays: "Copy resume command" goes on with it. There is no such button for a shell, or for a session started outside the app or `dash`.
-- opencode gets `--port` and a password of its own, so that the server can read its events.
+- opencode 2 is a server and a terminal interface. Each opencode terminal gets its own `opencode serve`, on a free port of this computer and with a password of its own, and shows it with `opencode --server`. The dashboard reads the events there. That server ends with the terminal. With `--server` or `--standalone` of your own the dashboard adds nothing, and then only shows the terminal.
+- A plain `opencode`, started without the dashboard, starts a background server. That one continues every session that has a mark for unfinished work in the database of opencode, also one that still works in the dashboard. opencode has no setting against it, so the dashboard removes the mark of its own sessions when their work starts: `time_suspended` in `session_v2`, and the running rows in `job`. So a session that is cut off, for example by `restart.ps1`, waits for you and does not go on by itself. One case is left: a message that you send while a turn runs is taken over by a background server that starts before that turn ends.
+- opencode 2 keeps sessions in other tables of its database than opencode 1. The dashboard reads both, and shows a session once. At its first start, opencode 2 copies the sessions of opencode 1 into its tables and deletes their old events, so copy `opencode.db*` before that if you want to keep them. A session started outside the dashboard can show as idle while one step is silent for more than 2 minutes, because opencode writes its text when the step ends.
 - Under each title: the start of the session ID (click it to copy the whole ID), the program, the folder and where the session was opened: in this app, in your terminal (with `dash`) or outside the dashboard. A shell has no ID, and an opencode session gets one with its first prompt. "origin unknown" means that the server cannot be sure: it only knows the sessions it started since its own start and, of others, the Claude ones that run now. opencode does not tell that.
+- The hidden sessions are in `%LOCALAPPDATA%\agent-dashboard\hidden-sessions.json`, for the page in every browser and the sprite. A list that a browser kept from an earlier version is added to it the next time that browser opens the page.
 - Opening a session, in the list or under "Active now", brings it to the top of the list. It glides there after a click, and jumps after a key or if Windows is set to show no animations.
-
-## opencode with a short list of providers
-
-opencode loads all providers and models of models.dev, more than 300, which takes about 260 to 340 MB in every session. The server starts it, also for `dash`, with a list of only the providers that you can use: those with a login (`opencode auth login`), with a key in a variable, or named in your opencode config, plus opencode's own. It sets `OPENCODE_MODELS_PATH` for that. Your config, logins and cache are only read. The lists are in `%LOCALAPPDATA%\agent-dashboard\opencode-models-*.json` and hold no keys.
-
-- A new provider: run `opencode auth login` (this command always gets the full list), then start a new session. `/connect` in a session only offers the short list.
-- New models: opencode refreshes its own full list, and each new session gets a short list made from that.
-- If the full list, your config or your logins are missing or cannot be read, or name no known provider, nothing is set.
-- To turn it off, set the variable yourself, to the full list that opencode keeps, and restart the dashboard and your terminal: `setx OPENCODE_MODELS_PATH "$HOME\.cache\opencode\models.json"` in PowerShell. The server never replaces a value of yours.
-
-The variable is in the source of opencode 1.19.5 but not in its documentation. If an update drops it, opencode loads the full list again.
 
 ## dash: the same from your own terminal
 

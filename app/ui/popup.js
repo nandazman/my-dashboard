@@ -142,7 +142,7 @@ function button(className, testId, act, text = '') {
 function confirmed([text, sure, busy], testId, act, ready = () => true) {
   const box = el('div', 'halt'), about = el('p');
   const show = (asks) => { first.hidden = asks; about.hidden = no.hidden = yes.hidden = !asks; box.classList.toggle('asks', asks); };
-  const first = button('btn risk', testId, () => { if (ready()) { show(true); changed(); } }, text);
+  const first = button('btn risk', testId, () => { if (ready()) { show(true); box.scrollIntoView({ block: 'nearest' }); changed(); } }, text);
   const no = button('btn', `${testId}-cancel`, () => { show(false); changed(); }, 'Cancel');
   const yes = button('btn risk', `${testId}-confirm`, () => { if (ready()) { box.wait(true); act(); changed(); } }, sure);
   box.append(first, about, no, yes);
@@ -247,9 +247,13 @@ function card() {
   const inside = el('div', 'inside'), prompts = el('ul', 'prompts'), alone = el('div', 'alone'), subs = el('ul', 'subs'), acts = el('div', 'acts');
   let now;
   const tell = (message) => { said(''); send(message); };
-  li.stop = confirmed(['Stop', 'Confirm stop', 'Stopping…'], 'sprite-stop', () => tell({ do: 'stop', id: now.id }));
+  const makeStop = (text, testId, agent) => confirmed([text, 'Confirm stop', 'Stopping…'], testId, () => tell({ do: 'stop', id: now.id, agent }));
+  li.stop = makeStop('Stop main chat', 'sprite-stop', null);
   li.close = confirmed(['Close session', 'Confirm close', 'Closing…'], 'sprite-close-session', () => tell({ do: 'close', id: now.id, terminal: now.close.terminal }));
   li.close.firstChild.classList.remove('risk');
+  // Without the question of the others: nothing ends, and the page shows it again.
+  li.forget = button('btn', 'sprite-hide-session', () => { li.forget.wait(true); tell({ do: 'forget', id: now.id }); }, 'Hide');
+  li.forget.wait = (on) => { li.forget.disabled = on; };
   const openIt = () => button('btn', 'sprite-open-in-app', () => send({ do: 'open', id: now.id }), 'Open in the app');
   const makePrompt = (p) => {
     const box = PROMPTS[p.kind](p, (choice) => { box.wait(true); tell({ do: 'answer', id: now.id, terminal: now.close.terminal, ask: p.id, choice }); changed(); }, openIt());
@@ -261,8 +265,9 @@ function card() {
   b.append(el('span', 'slot'), el('span', 't'), src, sub);
   fold.append(icon('fold'));
   subs.ariaLabel = 'Sub-agents';
-  acts.append(li.stop, li.close); inside.append(prompts, alone, subs, acts); li.append(b, fold, inside);
-  li.fold = (on) => { inside.hidden = !on; fold.ariaExpanded = on; li.classList.toggle('on', on); for (const n of [li.stop, li.close, ...prompts.children]) n.reset(); };
+  acts.append(li.stop, li.close, li.forget); inside.append(prompts, alone, subs, acts); li.append(b, fold, inside);
+  li.fold = (on) => { inside.hidden = !on; fold.ariaExpanded = on; li.classList.toggle('on', on); for (const n of [li.stop, li.close, ...prompts.children]) n.reset(); for (const one of subs.children) one.stop.reset(); };
+  li.stopOf = (agent) => (agent ? [...subs.children].find((one) => one.dataset.key === agent)?.stop : li.stop);
   li.prompts = () => [...prompts.children];
   li.fold(false);
   li.update = (s) => {
@@ -272,23 +277,29 @@ function card() {
     mark(b.children[0], s.kind); put(b.children[1], s.session); put(src, s.source);
     put(sub.children[0], WORD[s.kind]);
     put(sub.children[1], ` · ${s.folder}${n ? ` · ${n} sub-agent${n > 1 ? 's' : ''}` : ''}`);
-    sync(subs, s.agents, (a) => a.id, () => { const one = el('li'); one.append(el('span', 'slot'), el('span', 'n'), el('span', 'd')); return one; }, (one, a) => {
+    sync(subs, s.agents, (a) => a.id, (a) => {
+      const one = el('li');
+      one.stop = makeStop('Stop', 'sprite-stop-agent', a.id);
+      one.append(el('span', 'slot'), el('span', 'n'), el('span', 'd'), one.stop);
+      return one;
+    }, (one, a) => {
       one.className = a.kind;
       mark(one.children[0], a.kind); put(one.children[1], a.name);
       put(one.children[2], a.kind === 'working' ? ['Running', a.detail].filter(Boolean).join(', ') : a.kind === 'answer' && a.detail || WORD[a.kind]);
+      // By the rule of the page (canStop in public/draw.js): these all work or wait, so only the terminal counts.
+      one.stop.update(!!s.close, `Stop ${a.name}`);
     });
     li.stop.update(s.stop, 'Stop the main chat');
     li.close.update(!!s.close, 'Close session', s.close ? WHAT_CLOSES(s.close) : '');
+    li.forget.hidden = !!s.close; li.forget.ariaLabel = `Hide: ${s.session}`;
     const asked = s.close ? s.asks.filter((p) => Object.hasOwn(PROMPTS, p.kind)) : [];
     sync(prompts, asked, (p) => p.id, makePrompt, () => {});
     prompts.hidden = !asked.length;
     alone.hidden = !!asked.length || !asks(s.kind);
     put(alone.children[0], s.detail);
     put(alone.children[1], s.close ? 'This can only be answered in its terminal, which the app shows.' : `Answer in the ${s.folder} terminal. The app only shows the session.`);
-    subs.hidden = !n; acts.hidden = !s.stop && !s.close;
-    fold.hidden = !n && acts.hidden && prompts.hidden && alone.hidden;
+    subs.hidden = !n;
     fold.ariaLabel = `Details and actions: ${s.session}`;
-    if (fold.hidden) li.fold(false);
   };
   return li;
 }
@@ -382,17 +393,19 @@ function endSwipe(x) {
 const DO = {
   // Everything opens toward the middle of the screen: up from the bottom half, left from the right half.
   place({ right, below }) { root.classList.toggle('lefty', !right); root.classList.toggle('under', !below); told = ''; stack(); },
-  rows({ rows }) {
+  rows({ rows: all }) {
+    const rows = all.filter((s) => !s.hidden);
     $('h2', list).textContent = `Active now (${rows.length})`;
     sync($('ul', list), rows, (s) => s.id, card, (li, s) => li.update(s));
     $('ul', list).hidden = !rows.length; $('.empty', list).hidden = !!rows.length;
     // Answered somewhere else.
-    for (const t of [...toasts]) if (asks(t.s.kind) && !rows.some((r) => r.id === t.s.id && asks(r.kind))) drop(t);
+    for (const t of [...toasts]) if (asks(t.s.kind) && !all.some((r) => r.id === t.s.id && asks(r.kind))) drop(t);
     changed();
   },
-  did({ what, id, ok, message }) {
+  did({ what, id, agent, ok, message }) {
     const li = cards().find((n) => n.dataset.key === id);
-    if (what !== 'answer') li?.[what].wait(false);
+    if (what === 'stop') li?.stopOf(agent)?.wait(false);
+    else if (what !== 'answer') li?.[what].wait(false);
     // An answer that was taken leaves with the next reading.
     else if (!ok) li?.prompts().forEach((box) => box.wait(false));
     said(ok || what !== 'close' ? message : `Not closed. ${message}`, li ? $('.t', li).textContent : '');

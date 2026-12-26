@@ -1,10 +1,10 @@
 //! The steps of one opencode session. Messages and parts are read from the newest on by their indexes,
 //! and only as many as one answer holds.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::params;
 use serde_json::Value;
 
-use super::{Message, Opencode, Result, json, latest, recent, status_of};
+use super::{Message, Opencode, Result, latest, parts, recent, status_of, store::Store};
 use crate::{
     history::{self, Ask, Detail, MAX_PAGE, PAGE, Page, Step},
     js,
@@ -61,16 +61,11 @@ impl Opencode {
     }
 
     /// The database, and the session of that chat.
-    fn chat_of(
-        &self,
-        session: &str,
-        agent: &str,
-        now: f64,
-    ) -> Result<Option<(Connection, String)>> {
-        let Some(db) = Self::open(&self.file)? else {
+    fn chat_of(&self, session: &str, agent: &str, now: f64) -> Result<Option<(Store, String)>> {
+        let Some(db) = Store::open(&self.file)? else {
             return Ok(None);
         };
-        let tops = recent(&db, now)?;
+        let tops = recent(&db, now);
         let top = tops.iter().find(|s| s.id == session);
         let found = match agent {
             "" => top.map(|s| s.id.clone()),
@@ -89,41 +84,27 @@ impl Opencode {
         let Some((db, id)) = self.chat_of(session, agent, now)? else {
             return Ok(None);
         };
-        let updated = db.query_row(
-            "SELECT time_updated FROM session WHERE id = ?",
-            [&id],
-            |r| r.get(0),
-        )?;
+        let updated = db.listed.iter().find(|s| s.id == id);
+        let updated = updated.map_or(0, |s| s.changed);
         let last = latest(&db, &id)?.and_then(|(last, _)| last);
-        let chat = status_of(last.as_ref(), updated, now);
+        let chat = status_of(db.turn(&id)?, last.as_ref(), updated, now);
 
         // Past every id and time that there is.
         let mut from = (i64::MAX, String::new(), "\u{10ffff}".to_string());
         if let Some(before) = &ask.before {
-            let mut place = db.prepare(
-                "SELECT m.time_created, m.id FROM part p JOIN message m ON m.id = p.message_id WHERE p.id = ? AND p.session_id = ?",
-            )?;
-            let found = place.query_row([before, &id], |r| Ok((r.get(0)?, r.get(1)?)));
-            let Some((time, message)) = found.optional()? else {
+            let Some(message) = db.holder(&id, before)? else {
                 return Ok(None);
             };
-            from = (time, message, before.clone());
+            from = (message.at, message.id, before.clone());
         }
-        let mut messages = db.prepare(
-            "SELECT id, data FROM message WHERE session_id = ? AND (time_created, id) <= (?, ?) ORDER BY time_created DESC, id DESC",
-        )?;
-        let mut parts = db.prepare(
-            "SELECT id, data FROM part WHERE message_id = ? AND id < ? ORDER BY id DESC",
-        )?;
+        let mut messages = db.prepare(&db.messages(&id, "DESC"))?;
         let mut page = Page::default();
         let mut reached = ask.through.is_none();
         let mut rows = messages.query(params![id, from.0, from.1])?;
         while let Some(row) = rows.next()? {
             // A row that cannot be read leaves the others.
-            let Ok(data) = json(row, 1) else { continue };
-            let message = Message {
-                id: row.get(0)?,
-                data,
+            let Ok(message) = Message::read(row) else {
+                continue;
             };
             if message.data["role"] != "assistant" {
                 continue;
@@ -133,13 +114,11 @@ impl Opencode {
             } else {
                 "\u{10ffff}"
             };
-            let mut found = parts.query([message.id.as_str(), end])?;
-            while let Some(row) = found.next()? {
-                let part: String = row.get(0)?;
-                let Some(step) = json(row, 1)
-                    .ok()
-                    .and_then(|p| step(&part, &p, &message, chat))
-                else {
+            for (part, data) in parts(&db, &id, &message)?.iter().rev() {
+                if part.as_str() >= end {
+                    continue;
+                }
+                let Some(step) = step(part, data, &message, chat) else {
                     continue;
                 };
                 let many = page.steps.len();
@@ -158,17 +137,12 @@ impl Opencode {
         let Some((db, chat)) = self.chat_of(session, agent, now)? else {
             return Ok(None);
         };
-        let mut query = db.prepare(
-            "SELECT p.data, m.data FROM part p JOIN message m ON m.id = p.message_id WHERE p.id = ? AND p.session_id = ?",
-        )?;
-        let mut rows = query.query([id, &chat])?;
-        let Some(row) = rows.next()? else {
+        let Some(message) = db.holder(&chat, id)? else {
             return Ok(None);
         };
-        let (part, data) = (json(row, 0)?, json(row, 1)?);
-        let message = Message {
-            id: String::new(),
-            data,
+        let found = parts(&db, &chat, &message)?;
+        let Some((_, part)) = found.into_iter().find(|(part, _)| part == id) else {
+            return Ok(None);
         };
         // The same parts as in the list: not what the user typed, nor hidden text.
         if message.data["role"] != "assistant" || step(id, &part, &message, "").is_none() {

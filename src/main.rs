@@ -8,6 +8,7 @@ mod auth;
 #[cfg(windows)]
 mod conpty;
 mod files;
+mod hidden;
 mod history;
 #[cfg(windows)]
 mod job;

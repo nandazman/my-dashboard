@@ -37,6 +37,9 @@ use watch::{Notice, Watch};
 
 const NAME: &str = "Agent Dashboard";
 const HIDDEN: &str = "--hidden";
+/// Marks the start that `left_job` made, so that it does not make another.
+#[cfg(windows)]
+const APART: &str = "--apart";
 const WINDOW: &str = "main";
 /// Each read makes the server run `claude agents`, which takes about 0.2 s.
 const POLL: Duration = Duration::from_secs(10);
@@ -103,7 +106,32 @@ fn escape(text: &str) -> String {
     text.bytes().map(|b| format!("%{b:02X}")).collect()
 }
 
+/// Starts the app again outside the job of whatever started it: closing a dashboard session ends its
+/// job, and with it an app that the session started. False if the job does not allow that.
+#[cfg(windows)]
+fn left_job() -> bool {
+    use std::os::windows::process::CommandExt;
+    const BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    // An argument, not a variable: the server's sessions would inherit that.
+    if std::env::args_os().any(|a| a == APART) {
+        return false;
+    }
+    std::env::current_exe()
+        .and_then(|exe| {
+            std::process::Command::new(exe)
+                .args(std::env::args_os().skip(1))
+                .arg(APART)
+                .creation_flags(BREAKAWAY_FROM_JOB)
+                .spawn()
+        })
+        .is_ok()
+}
+
 fn main() {
+    #[cfg(windows)]
+    if left_job() {
+        return;
+    }
     let app = tauri::Builder::default()
         // First, so that a second start does nothing else.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {

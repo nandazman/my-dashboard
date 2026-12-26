@@ -47,8 +47,9 @@ pub enum Message {
     Page(String, Page),
     Made(String, isize),
     Failed(String),
-    /// What came of a "stop", "close" or "answer": the session, and what the server said.
-    Did(&'static str, String, Result<String, String>),
+    /// What came of a "stop", "close" or "answer": the session, the sub-agent if it was one, and what the
+    /// server said.
+    Did(&'static str, String, Option<String>, Result<String, String>),
 }
 
 /// Gets what the server said, on any thread.
@@ -170,6 +171,8 @@ struct Cat {
     slide: Option<((i32, i32), Tween)>,
     /// That way is a walk of its own, and when the next one may start.
     walking: bool,
+    /// The last walk that was not straight up or down went to the left.
+    turned: bool,
     rested: Instant,
     press: Option<Press>,
     push: Tween,
@@ -274,6 +277,7 @@ impl Cat {
             place: Place::default(),
             slide: None,
             walking: false,
+            turned: false,
             rested: Instant::now(),
             press: None,
             push: Tween::at(1.0),
@@ -350,7 +354,8 @@ impl Cat {
         self.slide = (glide && !self.calm).then(|| {
             let mut way = Tween::at(0.0);
             let (ms, curve) = if self.walking {
-                let far = (self.goal.0 - self.at.0).abs() as f32;
+                let (dx, dy) = (self.goal.0 - self.at.0, self.goal.1 - self.at.1);
+                let far = (dx as f32).hypot(dy as f32);
                 ((far * 1000.0 / (self.size() as f32 * PACE)) as u64, EVEN)
             } else {
                 (320, DRAWER)
@@ -425,9 +430,14 @@ impl Cat {
         match self.pack.strip(mood, self.size() as u32) {
             Ok(strip) => {
                 self.strip = strip;
-                // It is drawn on its way to the right.
-                if mood == Mood::Walking && self.goal.0 < self.at.0 {
-                    self.strip.mirror();
+                // It is drawn on its way to the right. Straight up or down it looks as it did before.
+                if mood == Mood::Walking {
+                    if self.goal.0 != self.at.0 {
+                        self.turned = self.goal.0 < self.at.0;
+                    }
+                    if self.turned {
+                        self.strip.mirror();
+                    }
                 }
             }
             Err(e) => log!("no picture: {e}"),
@@ -529,7 +539,7 @@ impl Cat {
         let look = self.look(now);
         let settings = &self.desk.settings;
         let marks = Marks {
-            count: self.desk.rows.len(),
+            count: self.desk.listed().count(),
             asks: self.desk.asks() > 0,
             muted: settings.muted,
             dark: self.dark,
@@ -840,10 +850,10 @@ impl Cat {
                 Message::Failed(_) => {}
                 // Without the popup, the next list shows what came of it.
                 Message::Did(..) if !self.popup.is_open() => {}
-                Message::Did(what, id, said) => {
+                Message::Did(what, id, agent, said) => {
                     let ok = said.is_ok();
                     let (Ok(message) | Err(message)) = said;
-                    let did = json!({ "do": "did", "what": what, "id": id, "ok": ok, "message": message });
+                    let did = json!({ "do": "did", "what": what, "id": id, "agent": agent, "ok": ok, "message": message });
                     self.popup.send(did);
                 }
             }
@@ -886,8 +896,9 @@ impl Cat {
                 self.changed();
             }
             Page::Hide => self.hide(true),
-            Page::Stop { id } => self.act("stop", Act::Stop(id.clone()), id),
+            Page::Stop { id, agent } => self.act("stop", Act::Stop(id.clone(), agent), id),
             Page::Close { id, terminal } => self.act("close", Act::Close(terminal), id),
+            Page::Forget { id } => self.act("forget", Act::Hide(id.clone()), id),
             Page::Answer {
                 id,
                 terminal,
@@ -906,7 +917,11 @@ impl Cat {
 
     fn act(&self, what: &'static str, act: Act, id: String) {
         let sprite = self.sprite.clone();
-        let done = move |said| sprite.send(Message::Did(what, id, said));
+        let agent = match &act {
+            Act::Stop(_, agent) => agent.clone(),
+            _ => None,
+        };
+        let done = move |said| sprite.send(Message::Did(what, id, agent, said));
         (self.outside.act)(act, Box::new(done));
     }
 
@@ -946,7 +961,7 @@ impl Cat {
 
     /// What a screen reader says of the window.
     fn name(&self) {
-        let (count, asks) = (self.desk.rows.len(), self.desk.asks());
+        let (count, asks) = (self.desk.listed().count(), self.desk.asks());
         let text = format!("Agent Dashboard: {count} active, {asks} waiting for you");
         let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
         // SAFETY: the text ends with a zero and lives during the call.

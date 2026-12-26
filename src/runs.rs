@@ -695,6 +695,9 @@ pub struct Session {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main_context: Option<Context>,
     pub status: &'static str,
+    /// The user took it off the lists, see hidden.rs.
+    #[serde(skip_serializing_if = "is_false")]
+    pub hidden: bool,
     pub last_activity: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
@@ -1073,6 +1076,7 @@ impl Scanner {
             main_usage,
             main_context: parent.as_ref().and_then(|p| p.counts.context()),
             status,
+            hidden: false,
             last_activity: js::iso(changed),
             source: None,
             opened: None,

@@ -68,6 +68,7 @@ pub enum Tell {
 #[derive(Default)]
 pub struct Desk {
     pub settings: Settings,
+    /// Also the sessions that the user hid, see `listed`.
     pub rows: Vec<Notice>,
     /// A game or another program fills the screen that the sprite is on.
     pub game: bool,
@@ -78,16 +79,19 @@ pub struct Desk {
 }
 
 impl Desk {
-    pub fn tell(&mut self, new: Vec<Notice>, list_open: bool) -> Tell {
+    pub fn tell(&mut self, mut new: Vec<Notice>, list_open: bool) -> Tell {
         if self.game {
             self.held.extend(new);
             return Tell::Nobody;
         }
-        // The open list already shows it.
-        if new.is_empty() || self.settings.muted || (list_open && !self.settings.hidden) {
+        if list_open && !self.settings.hidden {
+            // The open list already shows it, unless the user hid that session. A toast has no room there.
+            new.retain(|n| n.hidden);
+        }
+        if new.is_empty() || self.settings.muted {
             return Tell::Nobody;
         }
-        if self.settings.hidden {
+        if self.settings.hidden || list_open {
             return Tell::Windows(new);
         }
         self.shown.retain(|old| new.iter().all(|n| n.id != old.id));
@@ -123,13 +127,13 @@ impl Desk {
     pub fn mood(&self, dragged: bool) -> Mood {
         if dragged {
             Mood::Dragged
-        } else if self.asks() > 0 {
+        } else if self.asks() > 0 || self.shown.iter().any(|n| n.kind.asks()) {
             Mood::Asking
         } else if self.shown.iter().any(|n| n.kind == Kind::Finished) {
             Mood::Finished
-        } else if self.rows.iter().any(|n| n.kind == Kind::Working) {
+        } else if self.listed().any(|n| n.kind == Kind::Working) {
             Mood::Working
-        } else if self.rows.is_empty() {
+        } else if self.listed().next().is_none() {
             Mood::Sleeping
         } else {
             Mood::Idle
@@ -143,7 +147,12 @@ impl Desk {
     }
 
     pub fn asks(&self) -> usize {
-        self.rows.iter().filter(|n| n.kind.asks()).count()
+        self.listed().filter(|n| n.kind.asks()).count()
+    }
+
+    /// What the list shows and the number counts.
+    pub fn listed(&self) -> impl Iterator<Item = &Notice> {
+        self.rows.iter().filter(|n| !n.hidden)
     }
 }
 
@@ -165,17 +174,26 @@ pub fn keep_inside((x, y): (i32, i32), size: i32, area: Area, zoom: f32) -> (i32
     (fit(x, area.left, area.right), fit(y, area.top, area.bottom))
 }
 
-/// Where a walk ends: to one side at the same height, never past the edge of this area. `dice` is any number.
+/// Where a walk ends: right, left, up, down or on a diagonal, never past the edge of this area. `dice` is any number.
 pub fn stroll((x, y): (i32, i32), size: i32, area: Area, zoom: f32, dice: u64) -> (i32, i32) {
+    const WAYS: [(i32, i32); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, -1),
+        (0, 1),
+        (1, -1),
+        (1, 1),
+        (-1, -1),
+        (-1, 1),
+    ];
     let far = ((80 + dice % 320) as f32 * zoom) as i32;
-    let far = if dice >> 32 & 1 == 0 { far } else { -far };
-    let to = |by: i32| keep_inside((x + by, y), size, area, zoom);
-    // It turns round where there is no room.
-    if to(far).0 == x + far {
-        to(far)
-    } else {
-        to(-far)
-    }
+    let first = (dice >> 32) as usize % WAYS.len();
+    // Where there is no room it takes the next way.
+    (0..WAYS.len())
+        .map(|i| WAYS[(first + i) % WAYS.len()])
+        .map(|(dx, dy)| (x + dx * far, y + dy * far))
+        .find(|&to| keep_inside(to, size, area, zoom) == to)
+        .unwrap_or((x, y))
 }
 
 /// Past the edge it follows the mouse less and less.
@@ -343,6 +361,7 @@ mod tests {
             stop: false,
             close: None,
             asks: vec![],
+            hidden: false,
         }
     }
 
@@ -432,6 +451,23 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_session_does_not_count_but_its_toast_does() {
+        let mut desk = desk(&[("a", Kind::Permission), ("w", Kind::Working)]);
+        for row in &mut desk.rows {
+            row.hidden = true;
+        }
+        assert_eq!((desk.listed().count(), desk.asks()), (0, 0));
+        assert_eq!(desk.mood(false), Mood::Sleeping);
+        let new = vec![desk.rows[0].clone()];
+        assert_eq!(desk.tell(new.clone(), false), Tell::Toasts(new.clone()));
+        assert_eq!(desk.mood(false), Mood::Asking);
+        assert_eq!(desk.tell(new.clone(), true), Tell::Windows(new.clone()));
+        // It is still true after a game.
+        desk.game(true);
+        assert_eq!(desk.game(false), Tell::Toasts(new));
+    }
+
+    #[test]
     fn an_opened_session_is_no_news_but_an_open_question_stays() {
         let mut desk = desk(&[("a", Kind::Answer), ("f", Kind::Finished)]);
         desk.seen("a");
@@ -498,23 +534,34 @@ mod tests {
             for size in [64, 96].map(|px| (px as f32 * zoom) as i32) {
                 let pad = (PAD * zoom) as i32;
                 let mut at = keep_inside((i32::MAX / 2, i32::MAX / 2), size, area, zoom);
-                let (y, mut sides) = (at.1, [0, 0]);
+                let mut ways = std::collections::HashMap::new();
                 for i in 0..5000u64 {
                     let to = stroll(at, size, area, zoom, i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    assert_eq!(keep_inside(to, size, area, zoom), to, "{at:?} to {to:?}");
                     assert!(
-                        to.0 >= area.left + pad && to.0 + size + pad <= area.right,
+                        to.0 >= area.left + pad && to.1 >= area.top + pad,
                         "{at:?} to {to:?}"
                     );
-                    assert!(to.1 == y && to.0 != at.0, "{at:?} to {to:?}");
-                    sides[usize::from(to.0 > at.0)] += 1;
+                    let (dx, dy) = (to.0 - at.0, to.1 - at.1);
+                    // Level, straight up or down, or at 45 degrees.
+                    assert!(
+                        (dx, dy) != (0, 0) && (dx == 0 || dy == 0 || dx.abs() == dy.abs()),
+                        "{at:?} to {to:?}"
+                    );
+                    *ways.entry((dx.signum(), dy.signum())).or_insert(0) += 1;
                     at = to;
                 }
-                assert!(sides[0] > 1000 && sides[1] > 1000, "{sides:?}");
+                assert!(
+                    ways.len() == 8 && ways.values().all(|n| *n > 300),
+                    "{ways:?}"
+                );
             }
         }
         // No room at all.
         let narrow = Area {
             right: SCREEN.left + 120,
+            top: 440,
+            bottom: 560,
             ..SCREEN
         };
         assert_eq!(stroll((1932, 500), 96, narrow, 1.0, 7), (1932, 500));

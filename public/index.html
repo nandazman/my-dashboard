@@ -112,7 +112,7 @@
 <script nonce="{{NONCE}}" src="/draw.js"></script>
 <script nonce="{{NONCE}}" src="/term.js"></script>
 <script nonce="{{NONCE}}">
-const { $, $$, el, put, set, count, icon, mark, toast, HIDDEN } = Dash;
+const { $, $$, el, put, set, count, icon, mark, toast } = Dash;
 const { MODES, panel, order, makeInside, updateInside, showAgent, makeId, toolName, openedOf } = RunsDraw;
 const POLL_MS = 4000;
 const DAY_MS = 86400000;
@@ -125,7 +125,8 @@ let openId = null, agentId = null; // the open session in use (address, keys, te
 let used = null; // the open row last clicked or focused
 let openTerminal = null, wanted = null; // terminals by id: of the open session, and one that was just started
 const modes = new Map(); // view by session; when absent, the terminal if it runs here, else Steps
-const hidden = Dash.hidden();
+const HIDDEN = 'runs-hidden-sessions'; // where this page kept the hidden sessions before the server did
+let hides = 0; // how many times one was hidden or shown again
 const rows = new Map();
 const infos = new Map(); // /api/session answers
 
@@ -143,7 +144,7 @@ const viewOf = (s) => {
   return s.terminal?.only ? 'terminal' : mode === 'terminal' && !s.terminal ? 'steps' : mode;
 };
 const recent = () => sessions.filter((s) => runsHere(s) || s.status === 'waiting' || Date.now() - time(s.lastActivity) <= DAY_MS).sort((a, b) => time(b.lastActivity) - time(a.lastActivity));
-const listed = () => recent().filter((s) => showHidden || !hidden.has(s.id));
+const listed = () => recent().filter((s) => showHidden || !s.hidden);
 const current = () => listed().find((s) => s.id === openId);
 const isTerminal = (id) => { const s = sessions.find((x) => x.id === id); return !!s && viewOf(s) === 'terminal'; };
 // Never a terminal, so closing something cannot bring up another session's terminal.
@@ -196,7 +197,7 @@ function makeRow(s) {
 
 function updateRow(li, s, now, depth) {
   const [open, sid, hide] = li.children, [slot, title, sub] = open.children;
-  const group = groupOf(s), off = hidden.has(s.id), on = openIds.has(s.id), running = s.agents.filter((a) => a.status === 'running').length;
+  const group = groupOf(s), off = !!s.hidden, on = openIds.has(s.id), running = s.agents.filter((a) => a.status === 'running').length;
   const parent = s.parent && sessions.find((p) => p.id === s.parent);
   const parentTitle = s.parent && (parent ? titleOf(parent) : `session ${s.parent.slice(0, 8)}`);
   sid.update(s);
@@ -308,7 +309,7 @@ function render() {
     back?.focus({ preventScroll: true });
   }
 
-  const off = all.filter((s) => hidden.has(s.id)).length;
+  const off = all.filter((s) => s.hidden).length;
   $('#none').hidden = !!shown.length;
   put($('#none'), off ? 'Every session is hidden.' : 'No session was active in the last 24 hours.');
   $('#show-hidden').hidden = !off;
@@ -384,23 +385,37 @@ function showSession(id) {
 }
 Dash.onLive(showSession);
 
-function toggleHidden(id) {
-  const s = sessions.find((x) => x.id === id), was = openIds.has(id), list = $$('.open'), at = list.indexOf(rows.get(id).querySelector('.open')), near = list[at + 1] || list[at - 1];
-  const save = () => { try { localStorage.setItem(HIDDEN, JSON.stringify([...hidden])); } catch {} };
+// The server keeps it, so that the sprite and other browsers leave the session out too.
+async function saveHidden(id, on) {
+  try { await post('/api/hide', { sessions: [id], hidden: on }); } catch (e) { toast(`Nothing changed. ${e.message}`); return false; }
+  hides++;
+  for (const s of sessions) if (s.id === id) s.hidden = on;
+  return true;
+}
+// Once: the list that this browser kept itself. In parts, because a request has a limit.
+async function uploadHidden() {
+  const old = localStorage.getItem(HIDDEN);
+  if (!old) return;
+  let ids = [];
+  try { ids = [JSON.parse(old)].flat().filter((id) => typeof id === 'string'); } catch {}
+  for (let i = 0; i < ids.length; i += 500) await post('/api/hide', { sessions: ids.slice(i, i + 500), hidden: true });
+  localStorage.removeItem(HIDDEN);
+}
+
+async function toggleHidden(id) {
+  const s = sessions.find((x) => x.id === id), hide = !s?.hidden;
+  if (!s || !await saveHidden(id, hide)) return;
+  const was = openIds.has(id), list = $$('.open'), at = list.indexOf(rows.get(id)?.querySelector('.open')), near = list[at + 1] || list[at - 1];
   const focus = () => (rows.get(id)?.querySelector('.open') || (near?.isConnected ? near : null) || $('#show-hidden')).focus();
-  if (hidden.delete(id)) {
-    save();
+  if (!hide) {
     render();
     focus();
     return toast(`“${titleOf(s)}” is back in the list.`);
   }
-  hidden.add(id);
-  save();
   change(() => { if (!showHidden && openIds.delete(id)) agentId = null; });
   focus();
-  toast(`Hid “${titleOf(s)}”.`, () => {
-    hidden.delete(id);
-    save();
+  toast(`Hid “${titleOf(s)}”.`, async () => {
+    if (!await saveHidden(id, false)) return;
     change(() => { if (was) openIds.add(openId = id); });
     focus();
   });
@@ -509,7 +524,7 @@ function openWanted() {
   const s = wanted && sessions.find((x) => x.terminal?.id === wanted);
   if (!s) return;
   wanted = null;
-  if (hidden.delete(s.id)) try { localStorage.setItem(HIDDEN, JSON.stringify([...hidden])); } catch {}
+  if (s.hidden) { s.hidden = false; saveHidden(s.id, false); }
   change(() => { openIds.add(openId = s.id); agentId = null; modes.set(s.id, 'terminal'); });
   TermView.focus();
 }
@@ -539,9 +554,12 @@ async function poll() {
   loading = true;
   again = false;
   try {
-    const res = await fetch('/api/runs');
+    if (!loaded) await uploadHidden().catch(() => {}); // the next load tries again
+    const before = hides, res = await fetch('/api/runs');
     if (!res.ok) throw new Error(res.status);
-    sessions = (await res.json()).sessions;
+    const { sessions: read } = await res.json();
+    // Read before the last hide, so it would undo that for a moment.
+    if (before === hides) sessions = read; else again = true;
     if (!loaded) {
       loaded = true;
       const asks = location.hash === '#new';

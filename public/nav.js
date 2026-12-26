@@ -67,20 +67,27 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
 .live > summary::-webkit-details-marker { display: none; }
 .live > summary svg, .live > summary .badge { display: none; }
 .live::details-content { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.live ul { flex: 1; min-height: 0; padding: 0.15rem 0.4rem 0.4rem; display: flex; flex-direction: column; gap: 2px; }
-.live li { flex: none; }
-.item { display: grid; grid-template-columns: 1rem minmax(0, 1fr); column-gap: 0.55rem; width: 100%; padding: 0.4rem 0.5rem; border: 1px solid transparent; border-radius: 7px; scroll-margin: 0.5rem; }
+.live > ul { flex: 1; min-height: 0; padding: 0.15rem 0.4rem 0.4rem; display: flex; flex-direction: column; gap: 2px; }
+.live > ul > li { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto; border: 1px solid transparent; border-radius: 7px; }
+.live li:has(> [aria-expanded="true"]) { border-color: var(--line); }
+.live li:has(> :is(.permission, .answer)) { background: var(--wait-tint); border-color: var(--wait-edge); }
+.live li:has(> [aria-current]) { box-shadow: 0 0 0 2px var(--accent); }
+.item { display: grid; grid-template-columns: 1rem minmax(0, 1fr); column-gap: 0.55rem; width: 100%; padding: 0.4rem 0.5rem; border-radius: 6px; scroll-margin: 0.5rem; }
 .item .slot { margin-top: 0.15rem; color: var(--done); }
 .item .t { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; line-height: 1.35; }
 .item .s { grid-column: 2; min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-size: 0.86rem; }
 .item .s b { font-weight: 600; }
 .item:is(.working, .finished) :is(.slot, b) { color: var(--accent); }
 .item.finished .t { font-weight: 600; }
-.item:is(.permission, .answer) { background: var(--wait-tint); border-color: var(--wait-edge); }
 .item:is(.permission, .answer) .slot { color: var(--wait-edge); }
 .item:is(.permission, .answer) .t { font-weight: 600; }
 .item:is(.permission, .answer) .s { color: var(--text); }
-.item[aria-current] { box-shadow: 0 0 0 2px var(--accent); }
+.btn.fold { width: 1.7rem; height: 1.7rem; margin: 0.2rem 0.2rem 0 0; } .fold[aria-expanded="true"] svg { transform: rotate(180deg); }
+.item:is(.permission, .answer) + .fold { color: var(--text); }
+.subs { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 0.35rem; padding: 0.1rem 0.5rem 0.5rem 1.2rem; }
+.subs li { display: grid; grid-template-columns: 1rem minmax(0, 1fr); column-gap: 0.55rem; font-size: 0.93rem; line-height: 1.4; overflow-wrap: anywhere; }
+.subs .slot { margin-top: 0.1rem; color: var(--wait-edge); } .subs .working .slot { color: var(--accent); }
+.subs .d { grid-column: 2; color: var(--muted); font-size: 0.86rem; } .subs :is(.permission, .answer) .d, .item:is(.permission, .answer) ~ .subs .d { color: var(--text); }
 .live .none { padding: 0.3rem 1rem; color: var(--muted); font-size: 0.93rem; }
 
 .toggle { display: flex; padding: 2px; border-radius: 7px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
@@ -165,7 +172,7 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
   button.node:hover { border-color: var(--accent); }
   .item:not(.permission, .answer):hover { background: var(--tint); }
 }
-@media (pointer: coarse) { .btn, .toggle button, .top nav a { min-height: 44px; } .btn.icon { min-width: 44px; } .item { min-height: 44px; } }
+@media (pointer: coarse) { .btn, .toggle button, .top nav a { min-height: 44px; } .btn.icon { min-width: 44px; } .item { min-height: 44px; } .btn.fold { height: 44px; margin: 0; } }
 @media (max-width: 760px) {
   body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); }
   .top { grid-area: 1 / 1; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 0.5rem; overflow: visible; padding: 0.6rem 1rem 0; border-right: 0; border-bottom: 1px solid var(--line); } .brand { width: 100%; padding: 0; }
@@ -175,7 +182,7 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
   .live > summary svg { display: block; margin-left: auto; }
   .live > summary .badge { display: inline; }
   .live[open] > summary svg { transform: rotate(180deg); }
-  .live ul { max-height: 55dvh; padding: 0 0.6rem 0.6rem; }
+  .live > ul { max-height: 55dvh; padding: 0 0.6rem 0.6rem; }
   #body { grid-area: 3 / 1; } #body.page { padding: 1rem 0.75rem 4rem; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -283,8 +290,6 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
   }
 
   /* ---------- Active now ---------- */
-  const HIDDEN = 'runs-hidden-sessions';
-  const hidden = () => { try { return new Set(JSON.parse(localStorage.getItem(HIDDEN)) || []); } catch { return new Set(); } };
   // In display order: what needs the user first. [word, mark]
   const STATES = { permission: ['Permission', 'waiting'], answer: ['Question', 'answer'], finished: ['Finished', 'done'], working: ['Working', 'running'], idle: ['Idle', 'idle'] };
   // By session that worked and was not opened since, on this device: 0 while it works, then the time it stopped.
@@ -295,6 +300,22 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
   // The same rule as the desktop notifications (app/src/watch.rs).
   const working = (s) => !s.terminal?.only && (s.source ? s.status === 'active'
     : !!s.mainWorking || s.agents.some((a) => a.status === 'running' || (s.status === 'active' && a.status === 'unknown')));
+
+  // The sub-agents that work or wait, by the rule of the sprite (app/src/watch.rs).
+  const openAgents = (s) => s.agents.flatMap(({ id, status, description, waitingFor }) => {
+    const state = status === 'waiting' ? (waitingFor === 'Waiting for permission' ? 'permission' : 'answer')
+      : status === 'running' || (status === 'unknown' && s.status === 'active') ? 'working' : '';
+    const detail = state === 'answer' ? waitingFor || STATES.answer[0] : state === 'permission' ? STATES.permission[0] : status === 'unknown' ? 'Running, quiet for 2 minutes' : 'Running';
+    return state ? [{ id, name: description?.trim() || 'Sub-agent with no description', state, detail }] : [];
+  });
+  // The sessions whose sub-agents show. Kept for this tab, because a click on the Skills page leaves the page.
+  const UNFOLDED = 'runs-unfolded-sessions';
+  const unfolded = new Set();
+  try { for (const id of JSON.parse(sessionStorage.getItem(UNFOLDED)) || []) unfolded.add(id); } catch {}
+  function unfold(id, on) {
+    if (on) unfolded.add(id); else unfolded.delete(id);
+    try { sessionStorage.setItem(UNFOLDED, JSON.stringify([...unfolded])); } catch {}
+  }
 
   const box = $('.live'), summary = $('summary', box), list = $('ul', box), none = $('.none', box);
   summary.append(icon('chev'));
@@ -309,19 +330,29 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
 
   const ageOf = (ms) => (ms < 60000 ? 'now' : ms < 3600000 ? `${Math.floor(ms / 60000)} min` : ms < 86400000 ? `${Math.floor(ms / 3600000)} h` : `${Math.floor(ms / 86400000)} d`);
   function makeItem(row) {
-    const li = el('li'), button = el('button', 'item');
-    button.type = 'button';
-    button.dataset.testId = `sidebar-session-${row.s.id.replace(/[^a-zA-Z0-9]+/g, '-')}`;
+    const li = el('li'), button = el('button', 'item'), fold = el('button', 'btn icon fold'), subs = el('ul', 'subs'), key = row.s.id.replace(/[^a-zA-Z0-9]+/g, '-');
+    button.type = fold.type = 'button';
+    button.dataset.testId = `sidebar-session-${key}`;
     button.append(el('span', 'slot'), el('span', 't'), el('span', 's'));
     button.lastChild.append(el('b'), el('span'));
-    button.onclick = () => { if (phone.matches) box.open = false; openLive(row.s.id); };
-    li.append(button);
+    button.onclick = () => { unfold(row.s.id, true); li.fold(); if (phone.matches) box.open = false; else li.scrollIntoView({ block: 'nearest' }); openLive(row.s.id); };
+    fold.dataset.testId = `sidebar-session-agents-${key}`;
+    fold.append(icon('chev'));
+    fold.onclick = () => { unfold(row.s.id, !unfolded.has(row.s.id)); li.fold(); if (!subs.hidden) li.scrollIntoView({ block: 'nearest' }); };
+    // Nothing to unfold without a sub-agent that works or waits.
+    li.fold = () => {
+      const on = unfolded.has(row.s.id), some = !!subs.children.length;
+      fold.hidden = !some;
+      subs.hidden = !some || !on;
+      set(fold, { 'aria-expanded': some && on });
+    };
+    li.append(button, fold, subs);
     return li;
   }
 
   // sessions: from /api/runs. open: ids the page shows now, so a finished one among them is seen.
   function live(sessions, open = new Set(), current = null) {
-    const off = hidden(), worked = readWorked(), now = Date.now(), rows = [];
+    const worked = readWorked(), now = Date.now(), rows = [];
     for (const s of sessions) {
       const runs = s.terminal?.exited === null, age = Math.max(0, now - (Date.parse(s.lastActivity) || 0));
       let state = '';
@@ -338,7 +369,7 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
         else if (!runs && age > 86400000) state = '';
       }
       if (!state && runs) state = 'idle';
-      if (state && !off.has(s.id)) rows.push({ s, state, age, runs });
+      if (state && !s.hidden) rows.push({ s, state, age, runs });
     }
     try { localStorage.setItem(WORKED, JSON.stringify(Object.fromEntries([...worked].slice(-200)))); } catch {}
 
@@ -346,23 +377,32 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
     rows.sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || a.age - b.age);
     const focused = list.contains(document.activeElement) && document.activeElement;
     sync(list, rows, (row) => row.s.id, makeItem, (li, { s, state, age, runs }) => {
-      const button = li.firstChild, [slot, title, sub] = button.children, name = s.title || 'No title';
+      const [button, fold, subs] = li.children, agents = openAgents(s), [slot, title, sub] = button.children, name = s.title || 'No title';
       button.className = `item ${state}`;
       mark(slot, STATES[state][1]);
       put(title, name);
       button.title = name;
       put(sub.firstChild, STATES[state][0]);
       const folder = s.cwd?.split(/[\\/]/).filter(Boolean).pop() || s.project || 'no project';
-      put(sub.lastChild, [` · ${folder}`, ageOf(age), !runs && 'view only'].filter(Boolean).join(' · '));
+      put(sub.lastChild, [` · ${folder}`, agents.length && count(agents.length, 'sub-agent'), ageOf(age), !runs && 'view only'].filter(Boolean).join(' · '));
       if (s.id === current) button.setAttribute('aria-current', 'true');
       else button.removeAttribute('aria-current');
+      set(fold, { 'aria-label': `Sub-agents of ${name}` });
+      set(subs, { 'aria-label': `Sub-agents of ${name}` });
+      sync(subs, agents, (a) => a.id, () => { const one = el('li'); one.append(el('span', 'slot'), el('span'), el('span', 'd')); return one; }, (one, a) => {
+        one.className = a.state;
+        mark(one.children[0], STATES[a.state][1]);
+        put(one.children[1], a.name);
+        put(one.children[2], a.detail);
+      });
+      li.fold();
     });
     if (focused && focused.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
 
-    const n = rows.filter((r) => r.state === 'permission' || r.state === 'answer').length, count = $('.badge', summary);
+    const n = rows.filter((r) => r.state === 'permission' || r.state === 'answer').length, waits = $('.badge', summary);
     put($('span', summary), `Active now (${rows.length})`);
-    put(count, `${n} waiting`);
-    count.hidden = !n;
+    put(waits, `${n} waiting`);
+    waits.hidden = !n;
     list.hidden = !rows.length;
     none.hidden = !!rows.length;
     waiting(n);
@@ -623,5 +663,5 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
     poll();
   }
 
-  return { $, $$, el, put, set, count, icon, mark, sync, md, live, onLive, toast, makePanel, makeCanvas, onKeys, walk, keyed: () => keyed, hidden, HIDDEN };
+  return { $, $$, el, put, set, count, icon, mark, sync, md, live, onLive, toast, makePanel, makeCanvas, onKeys, walk, keyed: () => keyed };
 })();

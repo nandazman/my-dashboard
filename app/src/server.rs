@@ -22,10 +22,12 @@ const MAX_LIST: u64 = 32 * 1024 * 1024;
 /// What the user can do to a session from the sprite.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
-    /// Interrupts the main chat of this session.
-    Stop(String),
+    /// Interrupts the main chat of this session, or stops only this sub-agent of it.
+    Stop(String, Option<String>),
     /// Ends what runs in this terminal.
     Close(String),
+    /// Takes this session off the lists.
+    Hide(String),
     /// Answers a prompt of the program in this terminal.
     Answer {
         terminal: String,
@@ -264,8 +266,9 @@ impl Client {
             .and_then(|(_, rest)| Some(rest.split_once('"')?.0))
             .ok_or("The page of the server has no token.")?;
         let (path, body) = match act {
-            Act::Stop(session) => ("stop", json!({ "session": session, "agent": null })),
+            Act::Stop(session, agent) => ("stop", json!({ "session": session, "agent": agent })),
             Act::Close(terminal) => ("close-session", json!({ "terminal": terminal })),
+            Act::Hide(session) => ("hide", json!({ "sessions": [session], "hidden": true })),
             Act::Answer {
                 terminal,
                 ask,
@@ -385,11 +388,22 @@ mod tests {
             (first, serde_json::from_str(body).unwrap(), result)
         };
         assert_eq!(
-            post(Act::Stop("s'1".into()), ("200 OK", said("Stopped."))),
+            post(Act::Stop("s'1".into(), None), ("200 OK", said("Stopped."))),
             (
                 "POST /api/stop HTTP/1.1".into(),
                 json!({ "session": "s'1", "agent": null }),
                 Ok("Stopped.".into())
+            )
+        );
+        assert_eq!(
+            post(
+                Act::Stop("s1".into(), Some("a1".into())),
+                ("409 Conflict", said("Nothing sent."))
+            ),
+            (
+                "POST /api/stop HTTP/1.1".into(),
+                json!({ "session": "s1", "agent": "a1" }),
+                Err("Nothing sent.".into())
             )
         );
         assert_eq!(
@@ -398,6 +412,14 @@ mod tests {
                 "POST /api/close-session HTTP/1.1".into(),
                 json!({ "terminal": "t1" }),
                 Err("Gone.".into())
+            )
+        );
+        assert_eq!(
+            post(Act::Hide("s1".into()), ("200 OK", said("Hidden."))),
+            (
+                "POST /api/hide HTTP/1.1".into(),
+                json!({ "sessions": ["s1"], "hidden": true }),
+                Ok("Hidden.".into())
             )
         );
         for (choice, sent) in [
@@ -431,7 +453,7 @@ mod tests {
             port: free_port(),
             program: "no-such-server".into(),
         };
-        let why = Client::act(server, &Act::Stop("a".into())).unwrap_err();
+        let why = Client::act(server, &Act::Stop("a".into(), None)).unwrap_err();
         assert_eq!(why, "The server does not run.");
     }
 
@@ -498,10 +520,17 @@ mod tests {
             ask: "p".into(),
             choice: Choice::One(1),
         };
-        for act in [Act::Stop("a".into()), Act::Close("t".into()), answer] {
+        for act in [Act::Stop("a".into(), None), Act::Close("t".into()), answer] {
             let why = Client::act(server.clone(), &act).unwrap_err();
             assert_eq!(why, "That session does not run in this app.");
         }
+
+        // "b" is hidden from here on, and its question below is still told.
+        let hid = Client::act(server.clone(), &Act::Hide("b".into())).unwrap();
+        assert!(hid.starts_with("Hidden."), "{hid}");
+        let listed = first.0.sessions().unwrap();
+        let hidden = listed.iter().filter(|s| s.hidden).map(|s| &*s.id);
+        assert_eq!(hidden.collect::<Vec<_>>(), ["b"]);
 
         let answer = |stop: &str, content| {
             let message = json!({ "role": "assistant", "model": "m", "stop_reason": stop, "content": content });

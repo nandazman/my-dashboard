@@ -216,7 +216,7 @@ pub async fn stop(t: &Terminal, s: &Session, agent: Option<&Agent>) -> Result<St
         None => "Stopped the main chat.".into(),
     };
     if t.tool == Tool::Opencode {
-        // For the main chat, opencode ends its sub-agents too.
+        // For the main chat, this ends its sub-agents too.
         return match t.abort(agent.map_or(&s.id, |a| &a.id)).await {
             Ok(true) => Ok(done),
             Ok(false) => Err("opencode was asked to stop, and has not finished that yet.".into()),

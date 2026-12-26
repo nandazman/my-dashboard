@@ -34,8 +34,8 @@ use tokio::{
 use crate::{
     Error,
     asks::{self, Asks, Refused},
-    auth::{self, Access, same},
-    js, models, open_session,
+    auth::{Access, same},
+    js, open_session,
     opencode_events::{self, Heard},
     runs::{self, Live},
     session::{Attached, Event, Session, Spec},
@@ -134,7 +134,7 @@ impl Start {
         })
     }
 
-    /// `origin` is that of this server.
+    /// `origin` is that of this server. The one of opencode runs when this returns.
     fn spec(&self, origin: &str) -> Result<Started, Error> {
         let command = self.tool.command()?;
         let path = self.env.iter().flatten();
@@ -160,12 +160,6 @@ impl Start {
             secret = Some(own);
         }
         if self.tool == Tool::Opencode && opencode_events::serves(&self.args) {
-            let own = opencode_events::Server::new()?;
-            args.extend(["--port".into(), own.port.to_string().into()]);
-            extra = own.env();
-            server = Some(own);
-        }
-        if self.tool == Tool::Opencode {
             let env = |name: &str| match &self.env {
                 Some(env) => env
                     .iter()
@@ -173,8 +167,10 @@ impl Start {
                     .map(|(_, value)| value.clone()),
                 None => std::env::var(name).ok(),
             };
-            let list = models::short_list(&env, self.cwd.as_ref(), &self.args, &auth::folder());
-            extra.extend(list.map(|file| (models::PATH, file)));
+            let own = opencode_events::Server::new(opencode_events::database(&env))?;
+            args.extend(["--server".into(), own.url().into()]);
+            extra = own.env();
+            server = Some(own);
         }
         args.extend(self.args.iter().map(Into::into));
         let spec = Spec {
@@ -186,6 +182,11 @@ impl Start {
             cols: self.size.0,
             rows: self.size.1,
         };
+        if let Some(server) = &mut server {
+            let mut opencode = spec.beside();
+            opencode.args(&command[1..]);
+            server.run(opencode)?;
+        }
         Ok(Started {
             spec,
             server,
@@ -277,10 +278,42 @@ impl Terminal {
     pub async fn end(&self) -> bool {
         self.closed.store(true, Ordering::Relaxed);
         let ended = self.session.end().await;
-        if !ended {
+        if ended {
+            self.end_server().await;
+        } else {
             self.closed.store(false, Ordering::Relaxed);
         }
         ended
+    }
+
+    /// Ends the server of opencode, after the work in it, so that opencode records that it was interrupted.
+    async fn end_server(&self) {
+        let Some(server) = &self.server else {
+            return;
+        };
+        let all = |heard: &Heard| heard.busy.iter().cloned().collect();
+        let _ = timeout(Duration::from_secs(3), self.interrupt(server, all)).await;
+        server.end();
+    }
+
+    /// Ends the turns of the sessions that `working` gives, until it gives none. False if that takes too long.
+    async fn interrupt(
+        &self,
+        server: &opencode_events::Server,
+        working: impl Fn(&Heard) -> Vec<String>,
+    ) -> Result<bool, Error> {
+        for _ in 0..30 {
+            let sessions = working(&lock(&self.heard));
+            if sessions.is_empty() {
+                return Ok(true);
+            }
+            for session in sessions {
+                opencode_events::abort(server, &session).await?;
+            }
+            // The events come a moment after the answer. The end of a sub-agent can make its parent work again.
+            sleep(Duration::from_millis(200)).await;
+        }
+        Ok(false)
     }
 
     /// The exit code to show. A program that was closed on purpose did not fail.
@@ -315,37 +348,11 @@ impl Terminal {
         done.ok()
     }
 
-    /// True once opencode does not work on this session any more.
+    /// True once opencode does not work on this session and its sub-agents any more.
     pub async fn abort(&self, session: &str) -> Result<bool, Error> {
-        let server = self.server.clone();
+        let server = self.server.as_ref();
         let server = server.ok_or("opencode runs without its server")?;
-        let id = session.to_string();
-        let busy = || lock(&self.heard).busy.contains(session);
-        let known = busy();
-        // On its own, because opencode gives up half way if the connection is closed before the answer.
-        let mut asked = tokio::spawn(async move { opencode_events::abort(&server, &id).await });
-        for _ in 0..100 {
-            if asked.is_finished() {
-                (&mut asked).await??;
-                return Ok(self.ends(&busy).await);
-            }
-            if known && !busy() {
-                return Ok(true);
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-        Ok(false)
-    }
-
-    /// The events can come a moment after the answer.
-    async fn ends(&self, busy: impl Fn() -> bool) -> bool {
-        for _ in 0..30 {
-            if !busy() {
-                return true;
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-        false
+        self.interrupt(server, |heard| heard.working(session)).await
     }
 
     /// Answers a prompt by its id. Nothing is sent if it is gone.
@@ -387,7 +394,10 @@ impl Terminal {
             id,
             project: js::basename(&self.cwd).into(),
             cwd: Some(self.cwd.clone()),
-            resume: None,
+            resume: self.recorded().and_then(|id| match self.tool {
+                Tool::Opencode => runs::resume_command("opencode", &id, Some(&self.cwd)),
+                _ => None,
+            }),
             title: title.into(),
             parent: None,
             started: Some(js::iso(self.started)),
@@ -406,8 +416,11 @@ impl Terminal {
             status: match exited {
                 Some(_) => "idle",
                 None if waiting => "waiting",
+                // Its events tell when it works, see Terminals::show.
+                None if self.server.is_some() && self.recorded().is_some() => "idle",
                 None => "active",
             },
+            hidden: false,
             last_activity: js::iso(active),
             source: (self.tool != Tool::Claude).then(|| self.tool.name()),
             opened: Some(self.opened),
@@ -531,8 +544,9 @@ impl Terminals {
         .await??;
         lock(&self.list).push(terminal.clone());
         if terminal.server.is_some() {
-            let terminal = terminal.clone();
+            let follows = terminal.clone();
             tokio::spawn(async move {
+                let terminal = follows;
                 while let Some(server) = terminal.server.as_ref().filter(|_| terminal.running()) {
                     let on_session = |id: &str| *lock(&terminal.recorded) = Some(id.into());
                     let _ = opencode_events::follow(server, on_session, &terminal.heard).await;
@@ -540,6 +554,11 @@ impl Terminals {
                     *lock(&terminal.heard) = Heard::default();
                     sleep(Duration::from_secs(1)).await;
                 }
+            });
+            let terminal = terminal.clone();
+            tokio::spawn(async move {
+                terminal.session.exited().await;
+                terminal.end_server().await;
             });
         }
         Ok(terminal)
@@ -552,15 +571,18 @@ impl Terminals {
         all.sort_by_key(|t| (t.running(), t.started as i64));
         let running: Vec<_> = all.iter().filter(|t| t.running()).cloned().collect();
         let mut rows: HashMap<String, Arc<Terminal>> = HashMap::new();
-        let mut asking = HashSet::new();
+        let mut asking = HashMap::new();
         let mut busy = HashSet::new();
         for terminal in all {
             if terminal.running() {
                 terminal.follow(live);
                 let heard = lock(&terminal.heard);
-                let permissions = heard.asking.values().filter(|a| a.permission);
-                asking.extend(permissions.map(|a| a.top.clone()));
+                let asked = heard.asking.values();
+                asking.extend(asked.map(|a| (a.top.clone(), a.about.clone())));
                 busy.extend(heard.busy.iter().cloned());
+                // opencode 2 runs sub-agents in the background. The session works as long as they do.
+                let own = terminal.recorded();
+                busy.extend(own.filter(|id| !heard.working(id).is_empty()));
             }
             let id = terminal.recorded();
             // Ended here, and opened again in another terminal.
@@ -615,11 +637,14 @@ impl Terminals {
             }
         }
         // opencode records nothing of a permission prompt, so only the events tell of it.
-        for s in sessions.iter_mut().filter(|s| asking.contains(&s.id)) {
+        for s in sessions.iter_mut() {
+            let Some(about) = asking.remove(&s.id) else {
+                continue;
+            };
             s.status = "waiting";
             s.waiting = true;
             s.main_working = false;
-            s.waiting_for = runs::PERMISSION.into();
+            s.waiting_for = about;
             s.plain_question = false;
         }
     }
@@ -627,7 +652,10 @@ impl Terminals {
     pub async fn close(&self) {
         let mut closing = JoinSet::new();
         for terminal in self.all() {
-            closing.spawn(async move { terminal.session.close().await });
+            closing.spawn(async move {
+                terminal.session.close().await;
+                terminal.end_server().await;
+            });
         }
         closing.join_all().await;
     }

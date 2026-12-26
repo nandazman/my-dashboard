@@ -214,6 +214,9 @@ fn wait_for(file: &Path) -> Option<Value> {
 
 const ECHO: &str = "require('fs').writeFileSync(process.argv[2], JSON.stringify({ args: process.argv.slice(3), cwd: process.cwd(), nested: process.env.CLAUDECODE ?? null }))";
 
+/// Put before the code that stands for opencode: with "serve" it only listens, as the server of opencode does.
+const SERVE: &str = "const at = process.argv.indexOf('serve'); if (at > 0) { require('net').createServer().listen(+process.argv[process.argv.indexOf('--port') + 1], '127.0.0.1'); return; }";
+
 #[test]
 fn stops_nothing_without_the_checks_or_in_a_session_that_runs_elsewhere() {
     let home = Home::new();
@@ -1151,10 +1154,58 @@ fn closes_nothing_without_the_checks_or_in_a_session_that_runs_elsewhere() {
 }
 
 #[test]
+fn hides_sessions_for_every_client_and_after_a_restart() {
+    let home = Home::new();
+    home.log("s1.jsonl", &[typed(home.path())]);
+    home.log("s2.jsonl", &[typed(home.path())]);
+    let hidden = |server: &Server| -> Vec<String> {
+        let sessions = server.json("/api/runs")["sessions"].take();
+        let sessions = sessions.as_array().unwrap().iter();
+        let hidden = sessions.filter(|s| s["hidden"] == true);
+        hidden.map(|s| s["id"].as_str().unwrap().into()).collect()
+    };
+    let url = "/api/hide";
+    let body = |ids: Value, on: Value| json!({ "sessions": ids, "hidden": on }).to_string();
+    {
+        let server = Server::start(&home, &[]);
+        let token = server.token();
+        let hide = body(json!(["s1", "gone"]), json!(true));
+        assert_eq!(server.send("GET", url, &[], "").status, 405);
+        for (status, header) in [
+            (401, ("cookie", "")),
+            (403, ("x-open-token", "")),
+            (403, ("origin", "http://evil.example")),
+            (415, ("content-type", "text/plain")),
+        ] {
+            let reply = server.post(&token, url, &[header], &hide);
+            assert_eq!(reply.status, status, "{header:?}");
+        }
+        for bad in [
+            "null".into(),
+            body(json!("s1"), json!(true)),
+            body(json!([1]), json!(true)),
+            body(json!(["s1"]), json!(null)),
+        ] {
+            assert_eq!(server.post(&token, url, &[], &bad).status, 400, "{bad}");
+        }
+        assert!(hidden(&server).is_empty());
+        assert_eq!(server.post(&token, url, &[], &hide).status, 200);
+        assert_eq!(hidden(&server), ["s1"]);
+    }
+    let server = Server::start(&home, &[]);
+    assert_eq!(hidden(&server), ["s1"]);
+    let show = body(json!(["s1"]), json!(false));
+    assert_eq!(server.post(&server.token(), url, &[], &show).status, 200);
+    assert!(hidden(&server).is_empty());
+    // The log of a hidden session is not touched.
+    assert!(home.0.join(".claude/projects/proj/s1.jsonl").exists());
+}
+
+#[test]
 fn passes_the_prompt_to_the_command_as_one_argument() {
     let home = Home::new();
     home.log("here.jsonl", &[typed(home.path())]);
-    let echo = home.put("echo.js", ECHO);
+    let echo = home.put("echo.js", format!("{SERVE} {ECHO}"));
     let out = home.0.join("out.json");
     let command = json!([node(), echo, out]).to_string();
     let server = Server::start(
@@ -1195,7 +1246,8 @@ fn passes_the_prompt_to_the_command_as_one_argument() {
         assert_eq!(start("claude", prompt)["args"][5], sent);
     }
     let args = &start("opencode", nasty)["args"];
-    assert!(args[0] == "--port" && args[1].as_str().unwrap().parse::<u16>().unwrap() > 0);
+    let url = args[1].as_str().unwrap();
+    assert!(args[0] == "--server" && url.starts_with("http://127.0.0.1:"));
     assert_eq!(args[2], format!("--prompt={nasty}"));
     assert_eq!(start("shell", "")["args"], json!([]));
 }
@@ -1230,6 +1282,7 @@ fn a_held_prompt_is_answered_once_and_only_by_the_page() {
     home.log("here.jsonl", &[typed(home.path())]);
     // Stands for claude: tells what it was given, and stays.
     let code = "require('fs').writeFileSync(process.argv[2], JSON.stringify({ args: process.argv.slice(3), secret: process.env.AGENT_DASHBOARD_ASK ?? null })); setInterval(() => {}, 1000)";
+    let code = format!("{SERVE} {code}");
     let (script, out) = (home.put("claude.js", code), home.0.join("out.json"));
     let command = json!([node(), script, out]).to_string();
     let server = Server::start(&home, &[("OPEN_SESSION_CMD", &command)]);

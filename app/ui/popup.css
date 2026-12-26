@@ -47,9 +47,10 @@ svg { display: block; flex: none; }
 .fold { margin: 0.2rem 0.2rem 0 0; } .on > .fold svg { transform: rotate(180deg); } :is(.permission, .answer) + .fold { color: var(--text); }
 .inside { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 0.6rem; padding: 0.2rem 0.5rem 0.55rem 2.05rem; }
 .subs { display: flex; flex-direction: column; gap: 0.35rem; }
-.subs li { display: grid; grid-template-columns: 1rem minmax(0, 1fr); column-gap: 0.55rem; font-size: 0.93rem; line-height: 1.4; }
+.subs li { display: grid; grid-template-columns: 1rem minmax(0, 1fr) auto; column-gap: 0.55rem; font-size: 0.93rem; line-height: 1.4; }
 .subs .slot { margin-top: 0.1rem; color: var(--wait-edge); } .subs .working .slot { color: var(--accent); } .subs .n { overflow-wrap: anywhere; }
 .subs .d { grid-column: 2; color: var(--muted); font-size: 0.86rem; overflow-wrap: anywhere; } .subs :is(.permission, .answer) .d, :is(.permission, .answer) ~ .inside .d { color: var(--text); }
+.subs .halt { grid-area: 1 / 3 / span 2; align-self: center; } .subs .halt.asks { grid-area: 3 / 2 / auto / -1; margin: 0.2rem 0 0.3rem; }
 .prompts, .alone, .prompt, .question { display: flex; flex-direction: column; gap: 0.5rem; } .prompts { gap: 0.8rem; margin-left: -1.55rem; } .alone { align-items: flex-start; }
 .prompts p, .alone p { line-height: 1.4; overflow-wrap: anywhere; } .prompts .k { font-size: 0.86rem; } .prompts .k:empty, .alone .q:empty { display: none; } .prompts .q, .alone .q { font-weight: 600; }
 .what { padding: 0.55rem 0.65rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }

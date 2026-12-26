@@ -29,6 +29,8 @@ pub struct Session {
     pub main_working: bool,
     pub agents: Vec<Agent>,
     pub last_activity: String,
+    /// The user took it off the lists. It still notifies.
+    pub hidden: bool,
     /// Not set for Claude Code.
     pub source: Option<String>,
     pub cwd: Option<String>,
@@ -100,10 +102,12 @@ pub struct Notice {
     pub agents: Vec<Sub>,
     /// Whether the main chat can be interrupted, by the rule of the page (public/draw.js).
     pub stop: bool,
-    /// Set if the session can be closed.
+    /// Set if the session can be closed. Then its sub-agents can be stopped too.
     pub close: Option<Close>,
     /// The prompts that can be answered from here. A session can also wait without one.
     pub asks: Vec<Value>,
+    /// Not in the list and the count. Its toasts still need to know when it stops waiting.
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -211,6 +215,7 @@ impl Session {
                 dash: t.dash,
             }),
             asks: here.map(|t| t.asks.clone()).unwrap_or_default(),
+            hidden: self.hidden,
         }
     }
 }
@@ -292,7 +297,7 @@ impl Watch {
         }
     }
 
-    /// The active sessions of the list that `update` read last.
+    /// The active sessions of the list that `update` read last, also the hidden ones.
     pub fn active(&self, sessions: &[Session]) -> Vec<Notice> {
         let row = |s: &Session| {
             let known = self.known.get(&s.id);
@@ -406,6 +411,7 @@ mod tests {
             stop: false,
             close: None,
             asks: vec![],
+            hidden: false,
         };
         assert_eq!(watch.update(&tea), [expected]);
         assert_eq!(watch.update(&tea), []);
@@ -416,6 +422,18 @@ mod tests {
         assert_eq!(watch.update(&[works("a", 5)]), []);
         let again = [waits("a", 6, "Waiting for permission")];
         assert_eq!(kinds(&mut watch, &again), [Kind::Permission]);
+    }
+
+    #[test]
+    fn a_hidden_session_still_tells_when_it_waits() {
+        let hide = |mut s: Session| {
+            s.hidden = true;
+            s
+        };
+        let mut watch = settled(&[hide(works("a", 1))]);
+        let asked = [hide(waits("a", 2, "Waiting for permission"))];
+        assert_eq!(kinds(&mut watch, &asked), [Kind::Permission]);
+        assert!(watch.active(&asked)[0].hidden);
     }
 
     #[test]

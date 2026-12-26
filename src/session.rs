@@ -114,17 +114,12 @@ pub struct Session {
     group: Option<crate::job::Group>,
 }
 
-impl Session {
-    pub fn spawn(spec: Spec) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        #[cfg(windows)]
-        crate::conpty::load()?;
-        let start = size(spec.cols, spec.rows);
-        let pair = native_pty_system().openpty(start)?;
-
-        let mut cmd = CommandBuilder::new(&spec.program);
-        cmd.args(&spec.args);
-        cmd.cwd(&spec.cwd);
-        match &spec.env {
+impl Spec {
+    fn command(&self) -> CommandBuilder {
+        let mut cmd = CommandBuilder::new(&self.program);
+        cmd.args(&self.args);
+        cmd.cwd(&self.cwd);
+        match &self.env {
             Some(env) => {
                 cmd.env_clear();
                 for (key, value) in env {
@@ -139,13 +134,33 @@ impl Session {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        for (key, value) in &spec.extra {
+        for (key, value) in &self.extra {
             cmd.env(key, value);
         }
+        cmd
+    }
+
+    /// The same program in the same folder and environment, but outside the terminal and without arguments.
+    pub fn beside(&self) -> std::process::Command {
+        let mut beside = std::process::Command::new(&self.program);
+        beside
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(self.command().iter_full_env_as_str());
+        beside
+    }
+}
+
+impl Session {
+    pub fn spawn(spec: Spec) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(windows)]
+        crate::conpty::load()?;
+        let start = size(spec.cols, spec.rows);
+        let pair = native_pty_system().openpty(start)?;
 
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
-        let mut child = pair.slave.spawn_command(cmd)?;
+        let mut child = pair.slave.spawn_command(spec.command())?;
         let child_pid = child.process_id();
         #[cfg(windows)]
         let group = child
@@ -312,6 +327,17 @@ impl Session {
         None
     }
 
+    /// Waits for the end of the child.
+    pub async fn exited(&self) {
+        let (exited, mut events) = {
+            let s = self.shared.lock().unwrap();
+            (s.exited, s.events.subscribe())
+        };
+        if exited.is_none() {
+            exit(&mut events).await;
+        }
+    }
+
     /// Closes the PTY, which tells the child to end, and gives it a moment to do so.
     pub async fn close(&self) {
         let (exited, mut events, master) = {
@@ -343,13 +369,14 @@ impl Session {
 
 /// Waits a moment for the end of the child.
 async fn ended(events: &mut broadcast::Receiver<Event>) {
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        while !matches!(
-            events.recv().await,
-            Ok(Event::Exit(_)) | Err(RecvError::Closed)
-        ) {}
-    })
-    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), exit(events)).await;
+}
+
+async fn exit(events: &mut broadcast::Receiver<Event>) {
+    while !matches!(
+        events.recv().await,
+        Ok(Event::Exit(_)) | Err(RecvError::Closed)
+    ) {}
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {

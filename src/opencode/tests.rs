@@ -1,3 +1,4 @@
+use rusqlite::Connection;
 use serde_json::json;
 
 use super::*;
@@ -104,6 +105,12 @@ impl Db {
             &[part],
             age,
         );
+    }
+
+    fn store(&self) -> Store {
+        Store::open(&self.home.0.join("opencode.db"))
+            .unwrap()
+            .unwrap()
     }
 
     fn reader(&self) -> Opencode {
@@ -585,7 +592,7 @@ fn tells_the_context_of_the_last_request() {
         &[],
         1000,
     );
-    let of = |db: &Db, windows: &Windows| context(&db.db, "top", windows).unwrap().unwrap();
+    let of = |db: &Db, windows: &Windows| context(&db.store(), "top", windows).unwrap().unwrap();
     let windows = Windows::from([("a/x".to_string(), 100_000)]);
     let got = of(&db, &windows);
     assert_eq!(
@@ -600,5 +607,427 @@ fn tells_the_context_of_the_last_request() {
     assert_eq!(of(&db, &windows).used, None);
     db.session("new", None, 1000);
     db.user("new", "go");
-    assert_eq!(context(&db.db, "new", &windows).unwrap(), None);
+    assert_eq!(context(&db.store(), "new", &windows).unwrap(), None);
+}
+
+/// The tables of opencode 2, beside those of opencode 1, with rows as opencode 2.6.7 writes them.
+struct Db2(Db);
+
+impl Db2 {
+    fn new() -> Self {
+        let db = Db::new();
+        db.db
+            .execute_batch(
+                "CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, title text, directory text, time_created integer, time_updated integer, time_archived integer, tokens_input integer DEFAULT 0, tokens_output integer DEFAULT 0, tokens_reasoning integer DEFAULT 0, tokens_cache_read integer DEFAULT 0, tokens_cache_write integer DEFAULT 0, time_busy integer, time_idle integer, idle_outcome text);
+                 CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
+                 CREATE TABLE session_part (message_id text, session_id text, ordinal integer, type text, time_created integer, time_updated integer, data text, PRIMARY KEY (message_id, ordinal));
+                 CREATE TABLE kv (key text PRIMARY KEY, value text, time_updated integer);",
+            )
+            .unwrap();
+        Self(db)
+    }
+
+    fn run(&self, sql: &str, values: impl rusqlite::Params) {
+        self.0.db.execute(sql, values).unwrap();
+    }
+
+    /// `turn` is the outcome of its last turn, or "" while it works.
+    fn session(&self, id: &str, parent: Option<&str>, age: i64, turn: Option<&str>) {
+        let (now, at) = (self.0.now, self.0.now - age);
+        // The time and outcome of the turn before stay while it works.
+        let (busy, idle, outcome) = match turn {
+            None => (None, None, None),
+            Some("") => (Some(at), Some(at - 10), Some("succeeded")),
+            Some(outcome) => (Some(at - 10), Some(at), Some(outcome)),
+        };
+        self.run(
+            "INSERT INTO session_v2 (id, parent_id, title, directory, time_created, time_updated, time_busy, time_idle, idle_outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, parent, id, self.0.dir(), now - age - 5000, at, busy, idle, outcome],
+        );
+    }
+
+    fn say(&mut self, session: &str, kind: &str, data: Value, parts: &[Value], age: i64) -> String {
+        self.0.next += 1;
+        let (id, at) = (format!("msg_{:04}", self.0.next), self.0.now - age);
+        self.run(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![id, session, kind, self.0.next, at, at, data.to_string()],
+        );
+        for (ordinal, part) in parts.iter().enumerate() {
+            self.run(
+                "INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    id,
+                    session,
+                    ordinal as i64,
+                    part["type"].as_str(),
+                    at,
+                    at,
+                    part.to_string()
+                ],
+            );
+        }
+        id
+    }
+
+    fn user(&mut self, session: &str, text: &str) {
+        self.say(
+            session,
+            "user",
+            json!({ "text": text, "time": { "created": 5 } }),
+            &[],
+            1000,
+        );
+    }
+
+    fn answer(&mut self, session: &str, finish: &str, parts: &[Value]) -> String {
+        let data = json!({ "model": { "id": "m", "providerID": "fake" }, "content": [], "finish": finish, "time": { "created": self.0.now - 2000, "completed": self.0.now - 1000 },
+            "tokens": { "input": 70, "output": 15, "reasoning": 5, "cache": { "read": 30, "write": 0 } } });
+        self.say(session, "assistant", data, parts, 1000)
+    }
+}
+
+fn text(text: &str) -> Value {
+    json!({ "type": "text", "text": text })
+}
+
+fn call(name: &str, status: &str, input: Value, output: &str, metadata: Value) -> Value {
+    let mut state = json!({ "status": status, "input": input, "metadata": metadata });
+    if status == "error" {
+        state["error"] = json!({ "type": "tool.execution", "message": output });
+    } else if status == "completed" {
+        state["content"] = json!([{ "type": "text", "text": output }]);
+    }
+    json!({ "type": "tool", "id": "call_1", "name": name, "executed": false, "state": state, "time": { "created": 1000, "ran": 2000, "completed": 3000 } })
+}
+
+#[test]
+fn lists_the_sessions_of_opencode_2() {
+    const STALE: i64 = 3 * 60 * 1000;
+    let mut db = Db2::new();
+    let ask = json!({ "questions": [{ "question": "Which one?", "header": "h", "options": [{ "label": "A", "description": "" }] }] });
+    for (id, age, turn) in [
+        ("asks", STALE, ""),
+        ("busy", 1000, ""),
+        ("helped", 1000, "succeeded"),
+        ("killed", STALE, ""),
+        ("plain", 1000, "succeeded"),
+        ("replied", 1000, ""),
+        ("stopped", 1000, "interrupted"),
+    ] {
+        db.session(id, None, age, Some(turn));
+        db.user(id, "the request");
+    }
+    db.session("untouched", None, 1000, None);
+    db.run("UPDATE session_v2 SET title = NULL WHERE id = 'busy'", []);
+    let open = json!({ "model": { "id": "m", "providerID": "fake" }, "content": [], "time": { "created": 5 } });
+    db.say(
+        "asks",
+        "assistant",
+        open.clone(),
+        &[call("question", "running", ask, "", json!({}))],
+        STALE,
+    );
+    db.say("busy", "assistant", open.clone(), &[text("")], 1000);
+    db.say("killed", "assistant", open.clone(), &[text("")], STALE);
+    db.answer("helped", "stop", &[text("Started it.")]);
+    db.answer("plain", "stop", &[text("Done.\nShip it?")]);
+    db.say(
+        "plain",
+        "idle",
+        json!({ "outcome": "succeeded" }),
+        &[],
+        1000,
+    );
+    db.answer("replied", "stop", &[text("Ship it?")]);
+    db.user("replied", "yes");
+    // Stopped between two steps.
+    db.answer("stopped", "tool-calls", &[text("Ship it?")]);
+    for (id, turn) in [
+        ("works", ""),
+        ("halted", "interrupted"),
+        ("ended", "failed"),
+    ] {
+        db.session(id, Some("helped"), 1000, Some(turn));
+        db.user(
+            id,
+            "You are a subagent spawned by another session.\nthe brief",
+        );
+    }
+    db.answer("ended", "stop", &[text("the report")]);
+    db.run(
+        "UPDATE session_v2 SET tokens_input = 7, tokens_reasoning = 2 WHERE id = 'ended'",
+        [],
+    );
+
+    let rows = db.0.rows();
+    assert_eq!(
+        statuses(&rows),
+        [
+            ("asks", "waiting"),
+            ("busy", "active"),
+            ("helped", "active"),
+            ("killed", "idle"),
+            ("plain", "waiting"),
+            ("replied", "active"),
+            ("stopped", "idle"),
+        ]
+    );
+    assert_eq!(rows["asks"].waiting_for, "Which one?");
+    assert_eq!(rows["plain"].waiting_for, "Asked a question: Ship it?");
+    assert!(rows["plain"].plain_question && !rows["asks"].plain_question);
+    assert_eq!((&*rows["busy"].title, &*rows["plain"].title), ("", "plain"));
+    assert_eq!(rows["plain"].main_context.as_ref().unwrap().used, Some(100));
+    let kids = rows["helped"].agents.iter().map(|a| (&*a.id, a.status));
+    assert_eq!(
+        kids.collect::<Vec<_>>(),
+        [
+            ("ended", "done"),
+            ("halted", "stopped"),
+            ("works", "running")
+        ]
+    );
+    let used = rows["helped"].agents[0].usage.unwrap();
+    assert_eq!((used.input, used.output), (7, 2));
+
+    let (reader, now) = (db.0.reader(), db.0.now as f64);
+    let chat = reader.chat("plain", now).unwrap();
+    assert_eq!(
+        (&*chat.request, &*chat.result),
+        ("the request", "Done.\nShip it?")
+    );
+    assert_eq!(
+        reader.chat("asks", now).unwrap().question.unwrap().text,
+        "Which one?"
+    );
+    let run = reader.run("ended", "helped", now);
+    assert_eq!(run, Some(("the brief".into(), "the report".into())));
+
+    // A summary replaces the chat, and is no answer.
+    let done = json!({ "status": "completed", "summary": "## Goal", "model": { "id": "m", "providerID": "fake" }, "tokens": { "input": 9 } });
+    db.say("plain", "compaction", done, &[], 500);
+    let rows = db.0.rows();
+    assert_eq!(rows["plain"].main_context.as_ref().unwrap().used, None);
+    assert_eq!(rows["plain"].status, "waiting");
+    assert_eq!(reader.chat("plain", now).unwrap().result, "Done.\nShip it?");
+}
+
+#[test]
+fn keeps_the_sessions_of_opencode_1_until_opencode_2_goes_on_with_them() {
+    let mut db = Db2::new();
+    for id in ["same", "further", "deleted", "later"] {
+        db.0.session(id, None, 5000);
+        db.0.user(id, "old request");
+        db.0.answer(id, "old result", "stop");
+    }
+    // The copy holds the parts inside of the message.
+    let copy = json!({ "content": [text("copied result")], "finish": "stop", "time": { "completed": 9 }, "model": { "id": "m", "providerID": "fake" } });
+    for (id, age) in [("same", 5000), ("further", 1000)] {
+        db.session(id, None, age, None);
+        db.user(id, "copied request");
+        db.say(id, "assistant", copy.clone(), &[], 5000);
+    }
+    let results = |db: &Db2| {
+        let (reader, now) = (db.0.reader(), db.0.now as f64);
+        let mut found: Vec<_> =
+            db.0.rows()
+                .into_keys()
+                .map(|id| format!("{id}: {}", reader.chat(&id, now).unwrap().result))
+                .collect();
+        found.sort();
+        found
+    };
+    // Not all are copied yet.
+    let done = |db: &Db2, phase: &str| {
+        let value = json!({ "phase": phase }).to_string();
+        db.run(
+            "INSERT OR REPLACE INTO kv VALUES ('migration.v1-v2', ?, ?)",
+            params![value, db.0.now - 4000],
+        );
+    };
+    done(&db, "sessions");
+    let old = |id: &str| format!("{id}: old result");
+    assert_eq!(
+        results(&db),
+        [
+            old("deleted"),
+            "further: copied result".into(),
+            old("later"),
+            old("same")
+        ]
+    );
+    done(&db, "completed");
+    db.0.set("later", "time_updated", db.0.now);
+    assert_eq!(
+        results(&db),
+        ["further: copied result".into(), old("later"), old("same")]
+    );
+    let ask = crate::history::Ask::default();
+    let (reader, now) = (db.0.reader(), db.0.now as f64);
+    let page = reader.history("further", "", &ask, now).unwrap();
+    assert_eq!(page.steps[0].text, "copied result");
+    // Without the tables of opencode 1.
+    db.0.db
+        .execute_batch("DROP TABLE session; DROP TABLE message; DROP TABLE part;")
+        .unwrap();
+    assert_eq!(
+        results(&db),
+        ["further: copied result", "same: copied result"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn gives_the_steps_files_and_skills_of_opencode_2() {
+    use crate::history::Ask;
+    let mut db = Db2::new();
+    db.session("top", None, 1000, Some("succeeded"));
+    db.user("top", "go");
+    let dir = db.0.dir();
+    for file in ["new.txt", "old.txt", "shot.png", "added.txt", "moved.txt"] {
+        std::fs::write(format!("{dir}\\{file}"), "x").unwrap();
+    }
+    let write = |file: &str, said: &str| {
+        let said = format!("{said} file successfully: {file}");
+        call(
+            "write",
+            "completed",
+            json!({ "path": file, "content": "x" }),
+            &said,
+            json!({ "truncated": false }),
+        )
+    };
+    let patch = json!({ "files": [
+        { "file": "added.txt", "status": "added" }, { "file": "moved.txt", "status": "modified" }, { "file": "gone.txt", "status": "deleted" },
+    ] });
+    let shell = |command: &str, exit: i64| {
+        call(
+            "shell",
+            "completed",
+            json!({ "command": command }),
+            "out",
+            json!({ "exit": exit }),
+        )
+    };
+    let mut parts = vec![
+        text("I start"),
+        json!({ "type": "reasoning", "text": "hm" }),
+        call(
+            "skill",
+            "completed",
+            json!({ "id": "demo" }),
+            "",
+            json!({ "name": "demo" }),
+        ),
+        call("skill", "error", json!({ "id": "nope" }), "", json!({})),
+        write("new.txt", "Created"),
+        write("old.txt", "Wrote"),
+        call("patch", "completed", json!({ "patchText": "p" }), "", patch),
+        shell("x screenshot shot.png", 0),
+        shell("bad", 3),
+        call(
+            "edit",
+            "error",
+            json!({ "path": "failed.txt" }),
+            "not found",
+            json!({}),
+        ),
+    ];
+    // More than one digit, so that the ids must sort as numbers.
+    parts.extend([shell("ten", 0), shell("eleven", 0)]);
+    db.answer("top", "tool-calls", &parts);
+    db.say(
+        "top",
+        "skill",
+        json!({ "skill": "called", "name": "called", "text": "" }),
+        &[],
+        1000,
+    );
+    db.answer("top", "stop", &[text("See http://localhost:3000/a")]);
+
+    let (reader, now) = (db.0.reader(), db.0.now as f64);
+    let page = |before: Option<&str>| {
+        let ask = Ask {
+            before: before.map(Into::into),
+            through: None,
+        };
+        reader.history("top", "", &ask, now).unwrap()
+    };
+    let first = page(None);
+    let short = |s: &crate::history::Step| format!("{} {}", s.text, s.status);
+    let shown: Vec<_> = first.steps.iter().map(short).collect();
+    assert_eq!(
+        shown,
+        [
+            "See http://localhost:3000/a ",
+            "eleven ok",
+            "ten ok",
+            "failed.txt failed",
+            "bad failed",
+            "x screenshot shot.png ok",
+            "p ok",
+            "old.txt ok",
+            "new.txt ok",
+            "nope failed",
+        ]
+    );
+    assert!(first.more);
+    assert_eq!(
+        first.steps[1].at.as_deref(),
+        Some("1970-01-01T00:00:02.000Z")
+    );
+    assert_eq!(
+        first.steps[1].end.as_deref(),
+        Some("1970-01-01T00:00:03.000Z")
+    );
+    let rest = page(Some(&first.steps[9].id));
+    let shown: Vec<_> = rest.steps.iter().map(short).collect();
+    assert_eq!(
+        (shown, rest.more),
+        (vec!["demo ok".to_string(), "I start ".into()], false)
+    );
+    let one = reader.step("top", "", &first.steps[3].id, now).unwrap();
+    assert_eq!(
+        (&*one.input, &*one.output),
+        ("path: failed.txt", "not found")
+    );
+    let one = reader.step("top", "", &first.steps[1].id, now).unwrap();
+    assert_eq!(one.output, "out");
+    for id in ["", ":", "msg_0001:000000", "msg_9999:000000"] {
+        assert!(reader.step("top", "", id, now).is_none(), "{id}");
+    }
+
+    let (body, sources) = reader.extras("top", now).unwrap();
+    let skills = body["skills"].as_array().unwrap().iter();
+    let skills: Vec<_> = skills
+        .map(|s| format!("{} {}", s["skill"], s["via"]))
+        .collect();
+    assert_eq!(skills, [r#""demo" "tool""#, r#""called" "command""#]);
+    assert_eq!(
+        body["mainUsage"],
+        json!({ "input": 140, "output": 40, "cacheWrite": 0, "cacheRead": 60 })
+    );
+    let list = serde_json::to_value(&crate::refs::references(&sources).items).unwrap();
+    let list = list.as_array().unwrap().iter();
+    let mut found: Vec<_> = list
+        .map(|i| {
+            format!(
+                "{} {}",
+                js::basename(i["path"].as_str().unwrap()),
+                i["by"][0]["verbs"]
+            )
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "a []",
+            r#"added.txt ["created"]"#,
+            r#"moved.txt ["edited"]"#,
+            r#"new.txt ["created"]"#,
+            r#"old.txt ["edited"]"#,
+            r#"shot.png ["captured"]"#,
+        ]
+    );
 }
