@@ -1,0 +1,432 @@
+//! One PTY owned by the server. Clients attach and detach; the child keeps running.
+
+use std::{
+    collections::VecDeque,
+    ffi::OsString,
+    io::{Read, Write},
+    num::NonZeroU16,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+use axum::body::Bytes;
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tokio::sync::{
+    broadcast::{self, error::RecvError},
+    mpsc,
+};
+
+/// Output replayed to a client that attaches. Older output is dropped.
+pub const REPLAY_LIMIT: usize = 1024 * 1024;
+
+const REDRAW_PAUSE: Duration = Duration::from_millis(500);
+
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+
+#[derive(Clone)]
+pub enum Event {
+    Output(Bytes),
+    /// The size (columns, rows) of the output from here on.
+    Size(u16, u16),
+    /// The exit code.
+    Exit(u32),
+}
+
+/// What to run. The program is a full path, and nothing here is read by a shell.
+pub struct Spec {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub cwd: String,
+    /// Replaces the environment of the server.
+    pub env: Option<Vec<(String, String)>>,
+    /// Added to it.
+    pub extra: Vec<(&'static str, String)>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+struct Shared {
+    replay: Replay,
+    exited: Option<u32>,
+    /// The last output.
+    active: f64,
+    events: broadcast::Sender<Event>,
+    /// None once the session is closed.
+    master: Option<Box<dyn MasterPty + Send>>,
+    /// ConPTY loses a resize sent while it starts, so until the first output only `size` is set.
+    ready: bool,
+    /// What the terminal shows now.
+    screen: vt100::Parser,
+    /// The size the clients asked for.
+    size: PtySize,
+    /// The size the ConPTY has.
+    applied: PtySize,
+}
+
+/// What a client gets when it attaches.
+pub struct Attached {
+    /// Recent output with the terminal size (columns, rows) it was written for.
+    pub replay: Vec<(u16, u16, Bytes)>,
+    /// The start of the output is gone, so the replay may not give the whole screen.
+    pub truncated: bool,
+    /// The size now.
+    pub size: (u16, u16),
+    pub exited: Option<u32>,
+    pub events: broadcast::Receiver<Event>,
+}
+
+impl Shared {
+    fn apply_size(&mut self, size: PtySize) {
+        if let Some(master) = &self.master {
+            let _ = master.resize(size);
+            self.applied = size;
+            self.screen
+                .screen_mut()
+                .set_size(cells(size.rows), cells(size.cols));
+        }
+    }
+
+    /// Keeps the screen up to date. A crash on strange output must not end the session, only the screen is lost.
+    fn show(&mut self, data: &[u8]) {
+        let screen = std::panic::AssertUnwindSafe(&mut self.screen);
+        if std::panic::catch_unwind(move || { screen }.process(data)).is_err() {
+            self.screen = blank(self.applied);
+        }
+    }
+
+    /// As apply_size, for a size that stays: the clients hear of it.
+    fn change_size(&mut self, size: PtySize) {
+        if self.master.is_some() && self.applied != size {
+            self.apply_size(size);
+            let _ = self.events.send(Event::Size(size.cols, size.rows));
+        }
+    }
+}
+
+pub struct Session {
+    shared: Arc<Mutex<Shared>>,
+    input: mpsc::Sender<Bytes>,
+    pub child_pid: Option<u32>,
+    /// The child with everything it started.
+    #[cfg(windows)]
+    group: Option<crate::job::Group>,
+}
+
+impl Session {
+    pub fn spawn(spec: Spec) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(windows)]
+        crate::conpty::load()?;
+        let start = size(spec.cols, spec.rows);
+        let pair = native_pty_system().openpty(start)?;
+
+        let mut cmd = CommandBuilder::new(&spec.program);
+        cmd.args(&spec.args);
+        cmd.cwd(&spec.cwd);
+        match &spec.env {
+            Some(env) => {
+                cmd.env_clear();
+                for (key, value) in env {
+                    cmd.env(key, value);
+                }
+            }
+            // The port of this server is not for a dev server that is started in a session.
+            None => cmd.env_remove("PORT"),
+        }
+        for name in crate::open_session::INHERITED {
+            cmd.env_remove(name);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        for (key, value) in &spec.extra {
+            cmd.env(key, value);
+        }
+
+        let mut reader = pair.master.try_clone_reader()?;
+        let mut writer = pair.master.take_writer()?;
+        let mut child = pair.slave.spawn_command(cmd)?;
+        let child_pid = child.process_id();
+        #[cfg(windows)]
+        let group = child
+            .as_raw_handle()
+            .and_then(|child| crate::job::Group::of(child).ok());
+
+        let shared = Arc::new(Mutex::new(Shared {
+            replay: Replay::default(),
+            exited: None,
+            active: crate::js::now(),
+            events: broadcast::channel(1024).0,
+            master: Some(pair.master),
+            ready: !cfg!(windows),
+            screen: blank(start),
+            size: start,
+            applied: start,
+        }));
+        let (input, mut input_rx) = mpsc::channel::<Bytes>(64);
+
+        thread::spawn(move || {
+            while let Some(data) = input_rx.blocking_recv() {
+                if writer
+                    .write_all(&data)
+                    .and_then(|_| writer.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let reader_shared = shared.clone();
+        let reply = input.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            let mut cursor_answered = !cfg!(windows);
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                let mut data = buf[..n].to_vec();
+                // portable-pty opens ConPTY with INHERIT_CURSOR: it asks for the cursor position
+                // first and holds all output until answered. No client may be attached yet, so
+                // answer here, and hide the question so that a replay does not ask it again.
+                if !cursor_answered
+                    && let Some(at) = data
+                        .windows(CURSOR_QUERY.len())
+                        .position(|w| w == CURSOR_QUERY)
+                {
+                    cursor_answered = true;
+                    data.drain(at..at + CURSOR_QUERY.len());
+                    let _ = reply.blocking_send(Bytes::from_static(b"\x1b[1;1R"));
+                }
+                if data.is_empty() {
+                    continue;
+                }
+                let mut s = reader_shared.lock().unwrap();
+                let applied = s.applied;
+                s.replay.push(applied, &data, REPLAY_LIMIT);
+                s.show(&data);
+                s.active = crate::js::now();
+                let _ = s.events.send(Event::Output(data.into()));
+                if !s.ready {
+                    s.ready = true;
+                    let wanted = s.size;
+                    s.change_size(wanted);
+                }
+            }
+        });
+
+        let exit_shared = shared.clone();
+        thread::spawn(move || {
+            let code = child.wait().map_or(1, |status| status.exit_code());
+            let mut s = exit_shared.lock().unwrap();
+            s.exited = Some(code);
+            s.active = crate::js::now();
+            let _ = s.events.send(Event::Exit(code));
+        });
+
+        Ok(Self {
+            shared,
+            input,
+            child_pid,
+            #[cfg(windows)]
+            group,
+        })
+    }
+
+    /// Snapshot and subscription are taken under one lock, so no output is lost or repeated.
+    pub fn attach(&self) -> Attached {
+        let s = self.shared.lock().unwrap();
+        let bytes = |part: &VecDeque<u8>| {
+            let (a, b) = part.as_slices();
+            Bytes::from([a, b].concat())
+        };
+        Attached {
+            replay: s
+                .replay
+                .parts
+                .iter()
+                .map(|(size, part)| (size.cols, size.rows, bytes(part)))
+                .collect(),
+            truncated: s.replay.truncated,
+            size: (s.applied.cols, s.applied.rows),
+            exited: s.exited,
+            events: s.events.subscribe(),
+        }
+    }
+
+    /// The lines that the terminal shows now.
+    pub fn screen(&self) -> Vec<String> {
+        let s = self.shared.lock().unwrap();
+        let lines = s.screen.screen().rows(0, s.applied.cols);
+        lines.map(|line| line.trim_end().into()).collect()
+    }
+
+    pub async fn write(&self, data: Bytes) {
+        let _ = self.input.send(data).await;
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let mut s = self.shared.lock().unwrap();
+        s.size = size(cols, rows);
+        if s.ready {
+            let wanted = s.size;
+            s.change_size(wanted);
+        }
+    }
+
+    /// The size the clients asked for last.
+    pub fn size(&self) -> (u16, u16) {
+        let s = self.shared.lock().unwrap();
+        (s.size.cols, s.size.rows)
+    }
+
+    /// The exit code once the child has ended, and the time of the last output.
+    pub fn state(&self) -> (Option<u32>, f64) {
+        let s = self.shared.lock().unwrap();
+        (s.exited, s.active)
+    }
+
+    /// Makes a full-screen child draw everything again: one row less for a moment.
+    pub async fn redraw(&self) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            if !s.ready {
+                return;
+            }
+            let less = size(s.size.cols, s.size.rows - 1);
+            s.apply_size(less);
+        }
+        // claude redraws only once the size has been stable for a moment.
+        tokio::time::sleep(REDRAW_PAUSE).await;
+        let mut s = self.shared.lock().unwrap();
+        let wanted = s.size;
+        s.apply_size(wanted);
+    }
+
+    /// Whether the child started this process, or is it. None if that cannot be told.
+    pub fn has(&self, pid: u32) -> Option<bool> {
+        if self.child_pid == Some(pid) {
+            return Some(true);
+        }
+        #[cfg(windows)]
+        return self.group.as_ref()?.has(pid);
+        #[cfg(not(windows))]
+        None
+    }
+
+    /// Closes the PTY, which tells the child to end, and gives it a moment to do so.
+    pub async fn close(&self) {
+        let (exited, mut events, master) = {
+            let mut s = self.shared.lock().unwrap();
+            (s.exited, s.events.subscribe(), s.master.take())
+        };
+        // Not under the lock: closing can block until the reader thread has taken the last output.
+        thread::spawn(move || drop(master));
+        if exited.is_none() {
+            ended(&mut events).await;
+        }
+    }
+
+    /// As close, and then ends by force what is left, also what the child started outside the terminal.
+    /// False if the child still runs.
+    pub async fn end(&self) -> bool {
+        self.close().await;
+        #[cfg(windows)]
+        if let Some(group) = &self.group {
+            let mut events = self.shared.lock().unwrap().events.subscribe();
+            group.end();
+            if self.state().0.is_none() {
+                ended(&mut events).await;
+            }
+        }
+        self.state().0.is_some()
+    }
+}
+
+/// Waits a moment for the end of the child.
+async fn ended(events: &mut broadcast::Receiver<Event>) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(
+            events.recv().await,
+            Ok(Event::Exit(_)) | Err(RecvError::Closed)
+        ) {}
+    })
+    .await;
+}
+
+fn size(cols: u16, rows: u16) -> PtySize {
+    PtySize {
+        cols,
+        rows,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn cells(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
+}
+
+fn blank(size: PtySize) -> vt100::Parser {
+    vt100::Parser::new(cells(size.rows), cells(size.cols), 0)
+}
+
+/// Recent output, grouped by the terminal size it was written for. The ConPTY does not repaint for a
+/// new client, so output only looks right again in a terminal that goes through the same sizes.
+#[derive(Default)]
+struct Replay {
+    parts: VecDeque<(PtySize, VecDeque<u8>)>,
+    len: usize,
+    truncated: bool,
+}
+
+impl Replay {
+    /// Appends `data`; over `limit`, drops from the front up to the next line start so that a replay
+    /// does not begin inside an escape sequence or a UTF-8 character.
+    fn push(&mut self, size: PtySize, data: &[u8], limit: usize) {
+        match self.parts.back_mut() {
+            Some((last, part)) if *last == size => part.extend(data),
+            _ => self.parts.push_back((size, data.iter().copied().collect())),
+        }
+        self.len += data.len();
+        while self.len > limit {
+            self.truncated = true;
+            let over = self.len - limit;
+            let (_, part) = self.parts.front_mut().unwrap();
+            let cut = part
+                .iter()
+                .skip(over)
+                .position(|&b| b == b'\n')
+                .map_or(over.min(part.len()), |i| over + i + 1);
+            part.drain(..cut);
+            self.len -= cut;
+            if part.is_empty() {
+                self.parts.pop_front();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_is_bounded_and_starts_on_a_line() {
+        let mut replay = Replay::default();
+        for i in 0..100 {
+            // The size changes now and then, also inside what is kept at the end.
+            let line = format!("line {i}\n");
+            replay.push(size(80 + i / 3, 24), line.as_bytes(), 50);
+            assert!(replay.len <= 50);
+        }
+        assert!(replay.truncated && replay.parts.len() > 1);
+        let bytes: Vec<u8> = replay
+            .parts
+            .into_iter()
+            .flat_map(|(_, part)| part)
+            .collect();
+        assert_eq!(bytes.len(), replay.len);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("line "), "{text:?}");
+        assert!(text.ends_with("line 99\n"), "{text:?}");
+    }
+}

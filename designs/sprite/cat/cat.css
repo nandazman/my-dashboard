@@ -1,0 +1,65 @@
+/* The two sprite packs: outline, then one small motion per state. --size is the drawn size in px. */
+.cat { display: block; width: var(--size, 96px); height: var(--size, 96px); overflow: visible; --in: #2b2529; --out: #fff; }
+/* A dark line, then a light one: one of them always stands out from the wallpaper. */
+.cat .c-line { filter: drop-shadow(var(--a) 0 0 var(--in)) drop-shadow(calc(-1 * var(--a)) 0 0 var(--in)) drop-shadow(0 var(--a) 0 var(--in)) drop-shadow(0 calc(-1 * var(--a)) 0 var(--in)) drop-shadow(var(--b) 0 0 var(--out)) drop-shadow(calc(-1 * var(--b)) 0 0 var(--out)) drop-shadow(0 var(--b) 0 var(--out)) drop-shadow(0 calc(-1 * var(--b)) 0 var(--out)); }
+.cat.flat { --a: 0.9px; --b: 1.2px; } .cat.pixel { --a: 1px; --b: 1px; }
+.cat.asking { --out: #ffc533; } .cat.flat.asking { --b: 1.9px; }
+.cat * { transition: none; }
+.cat .eyes { transition: transform 220ms var(--ease-out, ease-out); }
+
+.flat :is(.c-tail, .c-wave, .c-breath, .c-leg, .c-bell, .c-z, .c-star, .c-lids, .c-step) { transform-box: fill-box; }
+.flat .c-tail { transform-origin: 100% 100%; } .flat .c-lids { transform-origin: 50% 50%; } .flat .c-breath { transform-origin: 50% 100%; }
+.flat .c-wave { transform-origin: 0 100%; } .flat .c-star { transform-origin: 50% 50%; } .flat :is(.c-leg, .c-bell, .c-step) { transform-origin: 50% 0; }
+.flat .c-head { transform-origin: 46px 56px; } .flat .c-all { transform-origin: 46px 92px; }
+
+/* Still poses. Reduced motion shows these. */
+.pixel :is(.f1, .f2) { visibility: hidden; }
+.flat.asking .c-head { transform: rotate(-4deg) translateY(-1px); }
+
+/* Motion. Nothing here runs under .calm. */
+:root:not(.calm) {
+  .flat:is(.idle, .working, .asking) .c-lids { animation: c-blink 5.2s linear infinite; }
+  .flat.idle .c-tail { animation: c-tail 5.2s ease-in-out infinite; }
+  .flat.working .c-tail { animation: c-tail 3.4s ease-in-out infinite; }
+  .flat.working .c-leg { animation: c-tap 4s ease-in-out infinite; } .flat.working .c-leg.r { animation-delay: 0.24s; }
+  .flat.working .c-key { animation: c-key 4s linear infinite; animation-delay: calc(var(--k) * 0.12s); }
+  .flat.sleeping .c-breath { animation: c-breath 3.6s ease-in-out infinite; }
+  .flat.sleeping .c-z { animation: c-z 3.6s ease-in-out infinite; animation-delay: calc(var(--k) * 0.5s); }
+  .flat.asking .c-wave { animation: c-wave 3.6s ease-in-out infinite; }
+  .flat.finished .c-all { animation: c-hop 0.52s cubic-bezier(0.3, 0, 0.4, 1) 2; }
+  .flat.finished .c-tail { animation: c-tail 1.4s ease-in-out infinite; }
+  .flat.finished .c-star { animation: c-star 1.4s ease-in-out infinite; animation-delay: calc(var(--k) * -0.45s); }
+  .flat.dragged .c-leg { animation: c-kick 0.9s ease-in-out infinite; } .flat.dragged .c-leg.r { animation-delay: -0.45s; }
+  .flat.dragged .c-tail { transform-origin: 100% 0; animation: c-kick 1.2s ease-in-out infinite; }
+  .flat.walking .c-step { animation: c-step 0.72s linear infinite; } .flat.walking .c-step.b { animation-delay: -0.36s; }
+  .flat.walking .c-all { animation: c-bob 0.36s ease-in-out infinite; } .flat.walking .c-tail { animation: c-kick 1.44s ease-in-out infinite; }
+
+  .pixel.idle .f0 { animation: p-idle0 5s steps(1) infinite; } .pixel.idle .f1 { animation: p-idle1 5s steps(1) infinite; } .pixel.idle .f2 { animation: p-idle2 5s steps(1) infinite; }
+  .pixel.working .f0 { animation: p-work0 4s steps(1) infinite; } .pixel.working :is(.f1, .f2) { animation: p-work1 4s steps(1) infinite; } .pixel.working .f2 { animation-delay: 0.24s; }
+  .pixel.asking .f0 { animation: p-wave0 3.6s steps(1) infinite; } .pixel.asking .f1 { animation: p-wave1 3.6s steps(1) infinite; }
+  .pixel:is(.sleeping, .finished, .dragged) .f0 { animation: p-a var(--t) steps(1) infinite; } .pixel:is(.sleeping, .finished, .dragged) .f1 { animation: p-b var(--t) steps(1) infinite; }
+  .pixel.sleeping { --t: 3.2s; } .pixel.finished { --t: 0.6s; } .pixel.dragged { --t: 0.7s; }
+}
+@keyframes c-blink { 0%, 94%, 100% { transform: none; } 97% { transform: scaleY(0.08); } }
+@keyframes c-tail { 0%, 62%, 100% { transform: none; } 72% { transform: rotate(-9deg); } 82% { transform: rotate(5deg); } 90% { transform: rotate(-4deg); } }
+/* Bursts with a rest, so the corner of the screen is not always moving. */
+@keyframes c-tap { 0%, 12%, 24%, 36%, 48%, 100% { transform: none; } 6%, 18%, 30%, 42% { transform: translateY(-3.5px); } }
+@keyframes c-key { 0%, 12%, 24%, 36%, 100% { opacity: 1; } 6%, 18%, 30% { opacity: 0.4; } }
+@keyframes c-breath { 50% { transform: scaleY(1.05); } }
+@keyframes c-z { 0% { opacity: 0; transform: translate(-3px, 5px); } 40%, 70% { opacity: 1; } 100% { opacity: 0; transform: translate(2px, -3px); } }
+@keyframes c-wave { 0%, 50%, 100% { transform: none; } 62%, 86% { transform: rotate(10deg); } 74% { transform: rotate(-5deg); } }
+@keyframes c-hop { 0%, 100% { transform: none; } 15% { transform: scale(1.04, 0.95); } 55% { transform: translateY(-7px); } }
+@keyframes c-star { 50% { transform: scale(0.6); opacity: 0.5; } }
+@keyframes c-kick { 0%, 100% { transform: rotate(-6deg); } 50% { transform: rotate(6deg); } }
+/* Back on the ground at an even speed, as the cat moves on, then forward through the air. */
+@keyframes c-step { 0%, 100% { transform: rotate(-19deg); } 50% { transform: rotate(19deg); } 75% { transform: translateY(-4px); } }
+@keyframes c-bob { 50% { transform: translateY(-1.3px); } }
+@keyframes p-idle0 { 0%, 78%, 97% { visibility: visible; } 70%, 86%, 94% { visibility: hidden; } 74%, 90% { visibility: visible; } }
+@keyframes p-idle1 { 0%, 74%, 90% { visibility: hidden; } 70%, 86% { visibility: visible; } }
+@keyframes p-idle2 { 0%, 97% { visibility: hidden; } 94% { visibility: visible; } }
+@keyframes p-work0 { 0%, 8%, 14%, 20%, 26%, 32%, 38%, 44%, 50% { visibility: visible; } 4%, 10%, 16%, 22%, 28%, 34%, 40%, 46% { visibility: hidden; } }
+@keyframes p-work1 { 0%, 8%, 20%, 32%, 44% { visibility: hidden; } 4%, 16%, 28%, 40% { visibility: visible; } }
+@keyframes p-wave0 { 0%, 60%, 80% { visibility: visible; } 50%, 70% { visibility: hidden; } }
+@keyframes p-wave1 { 0%, 60%, 80% { visibility: hidden; } 50%, 70% { visibility: visible; } }
+@keyframes p-a { 0% { visibility: visible; } 50%, 100% { visibility: hidden; } }
+@keyframes p-b { 0% { visibility: hidden; } 50%, 100% { visibility: visible; } }

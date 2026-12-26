@@ -1,0 +1,920 @@
+//! The terminals that this server owns. Each runs claude, opencode or a shell. Clients come and go: a page
+//! through `/ws`, and the `dash` program, which starts its own terminal, through `/ws/dash`.
+
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    io,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{
+        Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast::error::RecvError, watch},
+    task::JoinSet,
+    time::{MissedTickBehavior, interval, sleep, timeout},
+};
+
+use crate::{
+    Error,
+    asks::{self, Asks, Refused},
+    auth::{self, Access, same},
+    js, models, open_session,
+    opencode_events::{self, Heard},
+    runs::{self, Live},
+    session::{Attached, Event, Session, Spec},
+};
+
+const MAX_RUNNING: usize = 16;
+const MAX_CLIENTS: usize = 8; // for each terminal
+/// Each holds a connection, of which the server has few.
+const MAX_HELD: usize = 32;
+/// Long enough to read why it ended.
+const KEEP_ENDED_MS: f64 = 10.0 * 60.0 * 1000.0;
+const MAX_MESSAGE: usize = 1024 * 1024;
+// A client that is slow or gone, or many of them, cannot hold the server up.
+const SEND_TIME: Duration = Duration::from_secs(10);
+const REQUEST_TIME: Duration = Duration::from_secs(10);
+/// A client that has said nothing since the last ping is dropped at the next one.
+const PING_EVERY: Duration = Duration::from_secs(15);
+/// Nobody can type for so long at most.
+const ALONE_TIME: Duration = Duration::from_secs(8);
+const FIRST_SIZE: (u16, u16) = (80, 24);
+
+/// The only programs that can be started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Claude,
+    Opencode,
+    Shell,
+}
+
+impl Tool {
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Claude, Self::Opencode, Self::Shell]
+            .into_iter()
+            .find(|tool| tool.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Opencode => "opencode",
+            Self::Shell => "shell",
+        }
+    }
+
+    fn command(self) -> io::Result<Vec<String>> {
+        // OPEN_SESSION_CMD, a JSON array, replaces the program in tests.
+        if let Some(command) = open_session::command_from("OPEN_SESSION_CMD")? {
+            return Ok(command);
+        }
+        Ok(match self {
+            Self::Shell if cfg!(windows) => {
+                let shell = match skills::program("pwsh.exe") {
+                    Ok(_) => "pwsh.exe",
+                    Err(_) => "powershell.exe",
+                };
+                vec![shell.into(), "-NoLogo".into()]
+            }
+            Self::Shell => vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())],
+            _ => vec![self.name().into()],
+        })
+    }
+}
+
+pub struct Start {
+    pub tool: Tool,
+    pub args: Vec<String>,
+    pub cwd: String,
+    /// The environment of the terminal that `dash` runs in.
+    pub env: Option<Vec<(String, String)>>,
+    pub size: (u16, u16),
+    /// The id of the session in the logs, if it is known before the start.
+    pub recorded: Option<String>,
+}
+
+impl Start {
+    /// A new session with a first prompt, which a shell does not have.
+    pub fn fresh(tool: Tool, prompt: &str, cwd: String) -> Result<Self, Error> {
+        let mut recorded = None;
+        let args = match tool {
+            Tool::Claude => {
+                let id = uuid()?;
+                recorded = Some(id.clone());
+                let [end, prompt] = open_session::args_for(prompt);
+                vec!["--session-id".into(), id, end, prompt]
+            }
+            Tool::Opencode => vec![format!("--prompt={prompt}")],
+            Tool::Shell => Vec::new(),
+        };
+        Ok(Self {
+            tool,
+            args,
+            cwd,
+            env: None,
+            size: FIRST_SIZE,
+            recorded,
+        })
+    }
+
+    /// `origin` is that of this server.
+    fn spec(&self, origin: &str) -> Result<Started, Error> {
+        let command = self.tool.command()?;
+        let path = self.env.iter().flatten();
+        let path = path
+            .filter(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.as_str())
+            .next();
+        let program = match path {
+            Some(path) => skills::program_on(&command[0], path.as_ref())?,
+            None => skills::program(&command[0])?,
+        };
+        // The terminal would silently start in the home folder.
+        if !std::path::Path::new(&self.cwd).is_dir() {
+            return Err(format!("{} is not a folder", self.cwd).into());
+        }
+        let mut args: Vec<OsString> = command[1..].iter().map(Into::into).collect();
+        let mut extra = Vec::new();
+        let (mut server, mut secret) = (None, None);
+        if self.tool == Tool::Claude && asks::hooked(&self.args) {
+            let own = crate::new_token()?;
+            args.extend(["--settings".into(), asks::settings(origin).into()]);
+            extra.push((asks::SECRET_ENV, own.clone()));
+            secret = Some(own);
+        }
+        if self.tool == Tool::Opencode && opencode_events::serves(&self.args) {
+            let own = opencode_events::Server::new()?;
+            args.extend(["--port".into(), own.port.to_string().into()]);
+            extra = own.env();
+            server = Some(own);
+        }
+        if self.tool == Tool::Opencode {
+            let env = |name: &str| match &self.env {
+                Some(env) => env
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.clone()),
+                None => std::env::var(name).ok(),
+            };
+            let list = models::short_list(&env, self.cwd.as_ref(), &self.args, &auth::folder());
+            extra.extend(list.map(|file| (models::PATH, file)));
+        }
+        args.extend(self.args.iter().map(Into::into));
+        let spec = Spec {
+            program,
+            args,
+            cwd: self.cwd.clone(),
+            env: self.env.clone(),
+            extra,
+            cols: self.size.0,
+            rows: self.size.1,
+        };
+        Ok(Started {
+            spec,
+            server,
+            secret,
+        })
+    }
+}
+
+struct Started {
+    spec: Spec,
+    /// Of opencode.
+    server: Option<opencode_events::Server>,
+    /// Of the hook of claude, see asks.rs.
+    secret: Option<String>,
+}
+
+/// A random (version 4) UUID.
+fn uuid() -> Result<String, Error> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw)?;
+    raw[6] = raw[6] & 0x0f | 0x40;
+    raw[8] = raw[8] & 0x3f | 0x80;
+    let hex = crate::hex(&raw);
+    let parts = [
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..],
+    ];
+    Ok(parts.join("-"))
+}
+
+pub struct Terminal {
+    pub id: String,
+    pub tool: Tool,
+    cwd: String,
+    /// "dash" if it was started there, else "app".
+    opened: &'static str,
+    started: f64,
+    session: Session,
+    recorded: Mutex<Option<String>>,
+    /// What opencode tells in its events, and where it serves them.
+    heard: Mutex<Heard>,
+    server: Option<Arc<opencode_events::Server>>,
+    /// What claude asks, and the secret with which it tells that.
+    pub asks: Asks,
+    secret: Option<String>,
+    /// Held by who types, so that nobody else does while the server presses keys to stop something.
+    keys: tokio::sync::Mutex<()>,
+    clients: Arc<Semaphore>,
+    /// True while `dash` shows the session in a real terminal. Only that terminal sets the size then:
+    /// its window cannot follow a page, so it would draw broken.
+    dash: watch::Sender<bool>,
+    /// The user closed the session with the button of the page. Never set for any other end.
+    closed: AtomicBool,
+}
+
+/// The Esc key. As a single byte, it is lost if a mouse or focus report comes right after it: together they
+/// read as another key. claude and opencode take this form too, whether or not they asked for it.
+/// ponytail: an editor that they open in the terminal gets it as well, and may not know it.
+const ESC: &[u8] = b"\x1b[27u";
+
+impl Terminal {
+    fn running(&self) -> bool {
+        self.session.state().0.is_none()
+    }
+
+    async fn typed(&self, data: Bytes) {
+        // It can answer the prompt, of which claude tells nothing if the answer is "Yes".
+        if typed(&data) {
+            self.asks.release();
+        }
+        let esc = self.tool != Tool::Shell && *data == *b"\x1b";
+        let data = if esc { ESC.into() } else { data };
+        self.session.write(data).await;
+    }
+
+    pub async fn press(&self, key: &'static [u8]) {
+        self.typed(key.into()).await;
+    }
+
+    pub fn screen(&self) -> Vec<String> {
+        self.session.screen()
+    }
+
+    /// Ends the program and all that it started. If `dash` shows it, dash then ends the shell it was typed in.
+    /// False if it still runs.
+    pub async fn end(&self) -> bool {
+        self.closed.store(true, Ordering::Relaxed);
+        let ended = self.session.end().await;
+        if !ended {
+            self.closed.store(false, Ordering::Relaxed);
+        }
+        ended
+    }
+
+    /// The exit code to show. A program that was closed on purpose did not fail.
+    fn code(&self, exited: u32) -> u32 {
+        if self.closed.load(Ordering::Relaxed) {
+            0
+        } else {
+            exited
+        }
+    }
+
+    /// Runs `act`, which types, while nobody else can. With `wide`, the lines are long enough for a table
+    /// meanwhile. None if the terminal is narrow and `dash` holds its size, or if it takes too long.
+    pub async fn alone<T>(&self, wide: bool, act: impl Future<Output = T>) -> Option<T> {
+        const NARROW: u16 = 80;
+        const WIDE: u16 = 100;
+        let _keys = self.keys.lock().await;
+        let (cols, rows) = self.session.size();
+        let widen = wide && cols < NARROW;
+        if widen {
+            if *self.dash.borrow() {
+                return None;
+            }
+            self.session.resize(WIDE, rows);
+            // claude redraws only once the size has been stable for a moment.
+            sleep(Duration::from_millis(700)).await;
+        }
+        let done = timeout(ALONE_TIME, act).await;
+        if widen {
+            self.session.resize(cols, rows);
+        }
+        done.ok()
+    }
+
+    /// True once opencode does not work on this session any more.
+    pub async fn abort(&self, session: &str) -> Result<bool, Error> {
+        let server = self.server.clone();
+        let server = server.ok_or("opencode runs without its server")?;
+        let id = session.to_string();
+        let busy = || lock(&self.heard).busy.contains(session);
+        let known = busy();
+        // On its own, because opencode gives up half way if the connection is closed before the answer.
+        let mut asked = tokio::spawn(async move { opencode_events::abort(&server, &id).await });
+        for _ in 0..100 {
+            if asked.is_finished() {
+                (&mut asked).await??;
+                return Ok(self.ends(&busy).await);
+            }
+            if known && !busy() {
+                return Ok(true);
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        Ok(false)
+    }
+
+    /// The events can come a moment after the answer.
+    async fn ends(&self, busy: impl Fn() -> bool) -> bool {
+        for _ in 0..30 {
+            if !busy() {
+                return true;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Answers a prompt by its id. Nothing is sent if it is gone.
+    pub async fn answer(&self, id: &str, choice: &Value) -> Result<(), Refused> {
+        let Some(server) = &self.server else {
+            return self.asks.answer(id, choice);
+        };
+        let (path, body) = lock(&self.heard).take(id, choice)?;
+        let sent = opencode_events::reply(server, &path, body).await;
+        sent.map_err(|_| Refused::Gone)
+    }
+
+    pub fn recorded(&self) -> Option<String> {
+        lock(&self.recorded).clone()
+    }
+
+    /// Claude Code changes the id on /clear and /resume, so what it says now wins.
+    fn follow(&self, live: &Live) {
+        let Some(pid) = self.session.child_pid else {
+            return;
+        };
+        let found = live.iter().find(|(_, open)| open.pids.contains(&pid));
+        if let Some((id, _)) = found.filter(|_| self.tool == Tool::Claude) {
+            *lock(&self.recorded) = Some(id.clone());
+        }
+    }
+
+    /// The row of a session that the logs do not have.
+    fn row(&self, id: String, live: &Live) -> runs::Session {
+        let (exited, active) = self.session.state();
+        let open = live.get(&id).filter(|_| self.tool == Tool::Claude);
+        let waiting = exited.is_none() && open.is_some_and(|o| o.status == "waiting");
+        let title = match self.tool {
+            Tool::Claude => "Claude session",
+            Tool::Opencode => "opencode session",
+            Tool::Shell => "Shell",
+        };
+        runs::Session {
+            id,
+            project: js::basename(&self.cwd).into(),
+            cwd: Some(self.cwd.clone()),
+            resume: None,
+            title: title.into(),
+            parent: None,
+            started: Some(js::iso(self.started)),
+            ended: None,
+            waiting,
+            waiting_for: match open {
+                Some(open) if waiting => runs::popup_text(open).into(),
+                _ => String::new(),
+            },
+            plain_question: false,
+            main_working: false,
+            reading_report: false,
+            agents: Vec::new(),
+            main_usage: None,
+            main_context: None,
+            status: match exited {
+                Some(_) => "idle",
+                None if waiting => "waiting",
+                None => "active",
+            },
+            last_activity: js::iso(active),
+            source: (self.tool != Tool::Claude).then(|| self.tool.name()),
+            opened: Some(self.opened),
+            terminal: Some(self.shown(exited, true, live)),
+        }
+    }
+
+    fn shown(&self, exited: Option<u32>, only: bool, live: &Live) -> runs::Terminal {
+        let asks = match exited {
+            Some(_) => Vec::new(),
+            None if self.server.is_some() => lock(&self.heard).asks(),
+            None => self.asks.show(live),
+        };
+        runs::Terminal {
+            id: self.id.clone(),
+            tool: self.tool.name(),
+            exited: exited.map(|code| self.code(code)),
+            only,
+            dash: *self.dash.borrow(),
+            closed: false,
+            asks,
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where a program was opened that a session runs in: also in a shell of the app. None if it is not certain.
+fn opened(running: &[Arc<Terminal>], pid: u32) -> Option<&'static str> {
+    for terminal in running {
+        if terminal.session.has(pid)? {
+            return Some(terminal.opened);
+        }
+    }
+    Some("outside")
+}
+
+pub struct Terminals {
+    list: Mutex<Vec<Arc<Terminal>>>,
+    /// Held during a start, so that the limit holds.
+    starting: tokio::sync::Mutex<()>,
+    /// Only the Sessions page gets this. New on every start.
+    token: String,
+    origin: String,
+    access: Arc<Access>,
+    /// A place for each prompt that is held.
+    pub holding: Semaphore,
+}
+
+impl Terminals {
+    pub fn new(token: String, port: u16, access: Arc<Access>) -> Self {
+        Self {
+            list: Mutex::default(),
+            starting: tokio::sync::Mutex::default(),
+            token,
+            origin: format!("http://127.0.0.1:{port}"),
+            access,
+            holding: Semaphore::new(MAX_HELD),
+        }
+    }
+
+    fn all(&self) -> Vec<Arc<Terminal>> {
+        let mut list = lock(&self.list);
+        let now = js::now();
+        list.retain(|t| match t.session.state() {
+            (Some(_), ended) => now - ended < KEEP_ENDED_MS,
+            _ => true,
+        });
+        list.clone()
+    }
+
+    pub fn running(&self, id: &str) -> Option<Arc<Terminal>> {
+        self.all().into_iter().find(|t| t.id == id && t.running())
+    }
+
+    /// The terminal whose claude has this secret.
+    pub fn by_secret(&self, secret: &str) -> Option<Arc<Terminal>> {
+        let own = |t: &Arc<Terminal>| t.secret.as_ref().is_some_and(|own| same(own, secret));
+        self.all().into_iter().find(|t| own(t) && t.running())
+    }
+
+    pub fn room(&self) -> Result<(), Error> {
+        if self.all().iter().filter(|t| t.running()).count() < MAX_RUNNING {
+            return Ok(());
+        }
+        Err(format!("{MAX_RUNNING} terminals are running. End one first.").into())
+    }
+
+    pub async fn start(&self, start: Start) -> Result<Arc<Terminal>, Error> {
+        let _one = self.starting.lock().await;
+        self.room()?;
+        let origin = self.origin.clone();
+        let terminal = tokio::task::spawn_blocking(move || {
+            let Started {
+                spec,
+                server,
+                secret,
+            } = start.spec(&origin)?;
+            let opened = if start.env.is_some() { "dash" } else { "app" };
+            let terminal = Terminal {
+                id: crate::new_token()?[..32].into(),
+                tool: start.tool,
+                started: js::now(),
+                session: Session::spawn(spec)?,
+                cwd: start.cwd,
+                opened,
+                recorded: Mutex::new(start.recorded),
+                heard: Mutex::default(),
+                server: server.map(Arc::new),
+                asks: Asks::default(),
+                secret,
+                keys: tokio::sync::Mutex::default(),
+                clients: Arc::new(Semaphore::new(MAX_CLIENTS)),
+                dash: watch::Sender::new(false),
+                closed: AtomicBool::new(false),
+            };
+            Ok::<_, Error>(Arc::new(terminal))
+        })
+        .await??;
+        lock(&self.list).push(terminal.clone());
+        if terminal.server.is_some() {
+            let terminal = terminal.clone();
+            tokio::spawn(async move {
+                while let Some(server) = terminal.server.as_ref().filter(|_| terminal.running()) {
+                    let on_session = |id: &str| *lock(&terminal.recorded) = Some(id.into());
+                    let _ = opencode_events::follow(server, on_session, &terminal.heard).await;
+                    // What was answered meanwhile is not told again.
+                    *lock(&terminal.heard) = Heard::default();
+                    sleep(Duration::from_secs(1)).await;
+                }
+            });
+        }
+        Ok(terminal)
+    }
+
+    /// Marks the sessions that run here, and adds the ones that the logs do not have.
+    pub fn show(&self, sessions: &mut Vec<runs::Session>, live: &Live) {
+        let mut all = self.all();
+        // Of two for one session, the running one, else the later one, is shown.
+        all.sort_by_key(|t| (t.running(), t.started as i64));
+        let running: Vec<_> = all.iter().filter(|t| t.running()).cloned().collect();
+        let mut rows: HashMap<String, Arc<Terminal>> = HashMap::new();
+        let mut asking = HashSet::new();
+        let mut busy = HashSet::new();
+        for terminal in all {
+            if terminal.running() {
+                terminal.follow(live);
+                let heard = lock(&terminal.heard);
+                let permissions = heard.asking.values().filter(|a| a.permission);
+                asking.extend(permissions.map(|a| a.top.clone()));
+                busy.extend(heard.busy.iter().cloned());
+            }
+            let id = terminal.recorded();
+            // Ended here, and opened again in another terminal.
+            // The list is a few seconds old, so its own process can still be in it.
+            let own = terminal.session.child_pid;
+            let elsewhere = |id: &String| {
+                let open = live.get(id);
+                open.is_some_and(|o| o.pids.iter().any(|pid| Some(*pid) != own))
+            };
+            if !terminal.running() && id.as_ref().is_some_and(elsewhere) {
+                continue;
+            }
+            let id = id.unwrap_or_else(|| format!("terminal-{}", terminal.id));
+            rows.insert(id, terminal);
+        }
+        for s in sessions.iter_mut() {
+            // opencode does not tell which of its sessions are open, so only Claude Code ones are known here.
+            if let Some(open) = live.get(&s.id).filter(|_| s.source.is_none()) {
+                s.opened = open.pids.iter().find_map(|pid| opened(&running, *pid));
+            }
+            if let Some(terminal) = rows.remove(&s.id) {
+                s.opened = Some(terminal.opened);
+                let (exited, at) = terminal.session.state();
+                let mut shown = terminal.shown(exited, false, live);
+                // The logs look as if it still works for a while. Later news is from another program.
+                let closed = exited.is_some() && terminal.closed.load(Ordering::Relaxed);
+                shown.closed = closed && s.last_activity <= js::iso(at);
+                if shown.closed {
+                    s.status = "idle";
+                    s.waiting = false;
+                    s.waiting_for.clear();
+                    s.plain_question = false;
+                    s.main_working = false;
+                    s.reading_report = false;
+                    for agent in s.agents.iter_mut().filter(|a| a.runs()) {
+                        agent.status = "stopped";
+                        agent.waiting_for = None;
+                    }
+                }
+                s.terminal = Some(shown);
+            }
+        }
+        sessions.extend(rows.into_iter().map(|(id, t)| t.row(id, live)));
+        // opencode can write nothing for minutes, as during a long command, but its events tell that it works.
+        for s in sessions.iter_mut().filter(|s| s.source.is_some()) {
+            s.main_working = busy.contains(&s.id) && !s.waiting;
+            for agent in s.agents.iter_mut().filter(|a| busy.contains(&a.id)) {
+                agent.status = "running";
+            }
+            if s.main_working {
+                s.status = "active";
+            }
+        }
+        // opencode records nothing of a permission prompt, so only the events tell of it.
+        for s in sessions.iter_mut().filter(|s| asking.contains(&s.id)) {
+            s.status = "waiting";
+            s.waiting = true;
+            s.main_working = false;
+            s.waiting_for = runs::PERMISSION.into();
+            s.plain_question = false;
+        }
+    }
+
+    pub async fn close(&self) {
+        let mut closing = JoinSet::new();
+        for terminal in self.all() {
+            closing.spawn(async move { terminal.session.close().await });
+        }
+        closing.join_all().await;
+    }
+}
+
+pub fn router(terminals: Arc<Terminals>) -> Router {
+    Router::new()
+        .route("/ws", get(page_socket))
+        .route("/ws/dash", get(dash_socket))
+        .with_state(terminals)
+}
+
+fn text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    let value = headers.get(name).and_then(|v| v.to_str().ok());
+    value.unwrap_or("")
+}
+
+/// The token comes as a second WebSocket protocol, because an address can end up in a log or a history.
+async fn page_socket(
+    State(app): State<Arc<Terminals>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if text(&headers, header::ORIGIN.as_str()) != app.origin {
+        return (StatusCode::FORBIDDEN, "bad origin").into_response();
+    }
+    let protocols = text(&headers, header::SEC_WEBSOCKET_PROTOCOL.as_str());
+    if !protocols.split(',').any(|p| same(p.trim(), &app.token)) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    let wanted = query.get("terminal").map_or("", String::as_str);
+    let Some(terminal) = app.all().into_iter().find(|t| t.id == wanted) else {
+        return (StatusCode::NOT_FOUND, "no such terminal").into_response();
+    };
+    let Ok(place) = terminal.clients.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many clients").into_response();
+    };
+    upgrade
+        .max_message_size(MAX_MESSAGE)
+        .protocols(["terminal"])
+        .on_upgrade(move |socket| serve_client(terminal, socket, place, None, false))
+}
+
+/// The first message of `dash`.
+#[derive(Deserialize)]
+struct Request {
+    tool: String,
+    args: Vec<String>,
+    cwd: String,
+    env: Vec<(String, String)>,
+    cols: u16,
+    rows: u16,
+}
+
+/// web::guard has checked the code: it is signed with the login secret and works once. Unlike a page,
+/// this client may give arguments and a folder: whoever can read the secret can start programs anyway.
+async fn dash_socket(
+    State(app): State<Arc<Terminals>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let proof = app.access.dash_proof(text(&headers, crate::DASH_CODE));
+    let upgraded = upgrade
+        .max_message_size(MAX_MESSAGE)
+        .on_upgrade(move |mut socket| async move {
+            let Ok(Some(Ok(Message::Text(first)))) = timeout(REQUEST_TIME, socket.recv()).await
+            else {
+                return;
+            };
+            match start_for_dash(&app, &first).await {
+                Ok((terminal, place)) => {
+                    let size = terminal.session.size();
+                    terminal.dash.send_replace(true);
+                    serve_client(terminal.clone(), socket, place, Some(size), true).await;
+                    terminal.dash.send_replace(false);
+                }
+                Err(e) => {
+                    let _ = send(&mut socket, Message::Text(format!("error {e}").into())).await;
+                }
+            }
+        });
+    ([(crate::DASH_PROOF, proof)], upgraded).into_response()
+}
+
+async fn start_for_dash(
+    app: &Terminals,
+    first: &str,
+) -> Result<(Arc<Terminal>, OwnedSemaphorePermit), Error> {
+    let request: Request = serde_json::from_str(first)?;
+    let tool = Tool::parse(&request.tool).filter(|t| *t != Tool::Shell);
+    let tool = tool.ok_or("only claude and opencode can be started")?;
+    let size = |n: u16, first: u16| if sane(n) { n } else { first };
+    let start = Start {
+        tool,
+        args: request.args,
+        cwd: request.cwd,
+        env: Some(request.env),
+        size: (
+            size(request.cols, FIRST_SIZE.0),
+            size(request.rows, FIRST_SIZE.1),
+        ),
+        recorded: None,
+    };
+    let terminal = app.start(start).await?;
+    let place = terminal.clients.clone().try_acquire_owned()?;
+    Ok((terminal, place))
+}
+
+/// False if the client is gone or takes nothing any more.
+async fn send(socket: &mut WebSocket, message: Message) -> bool {
+    matches!(timeout(SEND_TIME, socket.send(message)).await, Ok(Ok(())))
+}
+
+/// Server to client: first the replay, as pairs of text "replay COLS ROWS" and a binary message, then
+/// text "live COLS ROWS" with the size now; later binary messages are live output, and text "size COLS ROWS"
+/// comes before output for another size. Text "exit CODE" means the child ended. A page also gets text
+/// "dash 1" while `dash` shows the session in a terminal, and "dash 0" when that ends. `dash` gets text
+/// "closed" before "exit" if the user closed the session in the page.
+/// Client to server: binary is terminal input; text "resize COLS ROWS" is the size of the client.
+/// `own` is that size, if it is already known.
+///
+/// The terminal has one size, so it takes that of the client that typed or changed size last. While
+/// `dash` is there, that is always the size of `dash`.
+async fn serve_client(
+    terminal: Arc<Terminal>,
+    mut socket: WebSocket,
+    _place: OwnedSemaphorePermit,
+    mut own: Option<(u16, u16)>,
+    is_dash: bool,
+) {
+    let session = &terminal.session;
+    let mut dash = terminal.dash.subscribe();
+    let held = || !is_dash && *terminal.dash.borrow();
+    let Attached {
+        replay,
+        mut truncated,
+        size: (cols, rows),
+        exited,
+        mut events,
+    } = session.attach();
+    let line = |text: String| Message::Text(text.into());
+    for (cols, rows, data) in replay {
+        let size = line(format!("replay {cols} {rows}"));
+        if !send(&mut socket, size).await || !send(&mut socket, Message::Binary(data)).await {
+            return;
+        }
+    }
+    if !is_dash && *dash.borrow_and_update() && !send(&mut socket, line("dash 1".into())).await {
+        return;
+    }
+    if !send(&mut socket, line(format!("live {cols} {rows}"))).await {
+        return;
+    }
+    if let Some(code) = exited
+        && !send(&mut socket, line(format!("exit {}", terminal.code(code)))).await
+    {
+        return;
+    }
+    let mut ping = interval(PING_EVERY);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut heard = true;
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                if is_dash
+                    && matches!(event, Ok(Event::Exit(_)))
+                    && terminal.closed.load(Ordering::Relaxed)
+                    && !send(&mut socket, line("closed".into())).await
+                {
+                    return;
+                }
+                let message = match event {
+                    Ok(Event::Output(data)) => Message::Binary(data),
+                    Ok(Event::Size(cols, rows)) => line(format!("size {cols} {rows}")),
+                    Ok(Event::Exit(code)) => line(format!("exit {}", terminal.code(code))),
+                    // The client fell behind. Drop it; it reconnects and gets a replay.
+                    Err(RecvError::Lagged(_) | RecvError::Closed) => return,
+                };
+                if !send(&mut socket, message).await {
+                    return;
+                }
+            }
+            Ok(()) = dash.changed(), if !is_dash => {
+                let on = u8::from(*dash.borrow_and_update());
+                if !send(&mut socket, line(format!("dash {on}"))).await {
+                    return;
+                }
+            }
+            _ = ping.tick() => {
+                if !std::mem::take(&mut heard) || !send(&mut socket, Message::Ping(Default::default())).await {
+                    return;
+                }
+            }
+            message = socket.recv() => {
+                heard = true;
+                match message {
+                    Some(Ok(Message::Binary(data))) => {
+                        let _keys = terminal.keys.lock().await;
+                        if let Some((cols, rows)) = own.filter(|own| !held() && *own != session.size() && typed(&data)) {
+                            session.resize(cols, rows);
+                        }
+                        if timeout(SEND_TIME, terminal.typed(data)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        if let Some((cols, rows)) = parse_resize(&text) {
+                            let _keys = terminal.keys.lock().await;
+                            own = Some((cols, rows));
+                            if held() {
+                                continue;
+                            }
+                            session.resize(cols, rows);
+                            if std::mem::take(&mut truncated) {
+                                let terminal = terminal.clone();
+                                tokio::spawn(async move { terminal.session.redraw().await });
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+/// False for what a terminal sends by itself: that it got or lost the focus, where the mouse is, and
+/// answers to questions of the program. Otherwise a window that nobody uses would take the size back.
+fn typed(data: &[u8]) -> bool {
+    let Some(rest) = data.strip_prefix(b"\x1b") else {
+        return true;
+    };
+    match rest {
+        [b'[', b'I' | b'O' | b'<' | b'?' | b'>', ..] => false,
+        [b'[', .., b'R' | b'n' | b'c' | b't'] => false,
+        [b'P' | b']', _, ..] => false,
+        _ => true,
+    }
+}
+
+fn sane(n: u16) -> bool {
+    (2..=1000).contains(&n)
+}
+
+fn parse_resize(text: &str) -> Option<(u16, u16)> {
+    let (cols, rows) = text.strip_prefix("resize ")?.split_once(' ')?;
+    let valid = |s: &str| s.parse::<u16>().ok().filter(|n| sane(*n));
+    Some((valid(cols)?, valid(rows)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_typing_from_what_a_terminal_sends_by_itself() {
+        for keys in [
+            "a",
+            "\r",
+            "\x1b",
+            "\x1b[A",
+            "\x1bOP",
+            "\x1b[1;5C",
+            "\x1b[200~x\x1b[201~",
+            "\x1b[65;30;97;1;0;1_",
+        ] {
+            assert!(typed(keys.as_bytes()), "{keys:?}");
+        }
+        for own in [
+            "\x1b[I",
+            "\x1b[O",
+            "\x1b[<35;1;1M",
+            "\x1b[?1;2c",
+            "\x1b[5;1R",
+            "\x1b]11;rgb:0/0/0\x07",
+            "\x1bP>|x\x1b\\",
+        ] {
+            assert!(!typed(own.as_bytes()), "{own:?}");
+        }
+    }
+
+    #[test]
+    fn makes_a_version_4_uuid() {
+        let id = uuid().unwrap();
+        assert_eq!((id.len(), &id[14..15]), (36, "4"));
+        assert!("89ab".contains(&id[19..20]) && id != uuid().unwrap());
+    }
+}

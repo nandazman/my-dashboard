@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>All cat states · Desktop sprite</title>
+<link rel="stylesheet" href="cat.css">
+<style>
+:root { color-scheme: light; } body { margin: 0; padding: 1.25rem; font: 14px/1.5 system-ui, sans-serif; background: #f6f7f8; color: #15181b; }
+h1 { margin: 0; font-size: 1.15rem; } h2 { margin: 1.1rem 0 0.4rem; font-size: 1rem; } p { margin: 0.2rem 0 0; color: #5d656e; }
+.row { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); min-width: 780px; } .row + .row { border-top: 0; }
+.scroll { overflow-x: auto; border-radius: 10px; }
+.row > div { display: grid; justify-items: center; align-content: end; gap: 0.6rem; padding: 1.1rem 0.25rem 0.6rem; font-size: 0.86rem; }
+.light { background: linear-gradient(168deg, #b9cbd6, #e4e8e6); } .white { background: #fff; } .dark { background: linear-gradient(168deg, #1b2a35, #0a191b); color: #e8eaed; }
+</style>
+</head>
+<body>
+<h1>All cat states</h1><p>Each style at 96 and 64 pixels, on light, white and dark. Open with #calm for the still poses.</p>
+<main id="all"></main>
+<script src="cat.js"></script>
+<script>
+const [mode, pack] = location.hash.slice(1).split('-');
+if (mode === 'calm' || matchMedia('(prefers-reduced-motion: reduce)').matches) document.documentElement.classList.add('calm');
+const NAMES = { idle: 'Idle', sleeping: 'Sleeping', working: 'Working', asking: 'Needs you', finished: 'Finished', dragged: 'Dragged' };
+for (const [id, name] of Object.entries(CAT_PACKS).filter(([p]) => !pack || p === pack)) {
+  const rows = (mode === 'big' ? [['light', [256]]] : [['light', [96, 64]], ['white', [96, 64]], ['dark', [96, 64]]])
+    .map(([bg, sizes]) => sizes.map((s) => `<div class="row ${bg}">${CAT_STATES.map((st) => `<div style="--size:${s}px">${catArt(id, st)}<span>${NAMES[st]}</span></div>`).join('')}</div>`).join('')).join('');
+  document.querySelector('#all').insertAdjacentHTML('beforeend', `<h2>${name}</h2><div class="scroll">${rows}</div>`);
+}
+</script>
+</body>
+</html>

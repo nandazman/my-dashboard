@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Agent Dashboard notifications</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<div class="pop" id="toasts" role="region" aria-label="Notifications"></div>
+<div class="pop panel off" id="list" role="dialog" aria-label="Active sessions">
+  <header><h2 class="num"></h2><button type="button" class="icon" id="more" aria-label="Sprite options" data-test-id="sprite-options"></button></header>
+  <p class="empty" hidden>Nothing is running.</p><ul></ul>
+  <div id="told" role="status" data-test-id="sprite-said" hidden><b class="cut"></b><p></p></div>
+</div>
+<div class="pop panel off" id="menu" role="menu" aria-label="Sprite options">
+  <button type="button" role="menuitemcheckbox" id="m-top" data-test-id="sprite-on-top"><span class="tick"></span>Stay on top</button>
+  <button type="button" role="menuitemcheckbox" id="m-mute" data-test-id="sprite-mute"><span class="tick"></span>Mute notifications</button>
+  <button type="button" role="menuitemcheckbox" id="m-walk" data-test-id="sprite-walk"><span class="tick"></span>Walk around</button>
+  <hr>
+  <button type="button" role="menuitemradio" id="m-64" data-test-id="sprite-small"><span class="tick"></span>Small, 64 px</button>
+  <button type="button" role="menuitemradio" id="m-96" data-test-id="sprite-large"><span class="tick"></span>Large, 96 px</button>
+  <hr>
+  <button type="button" role="menuitem" id="m-hide" data-test-id="sprite-hide"><span class="tick"></span>Hide sprite</button>
+</div>
+<p class="sr" role="status" id="say"></p>
+<script src="popup.js"></script>
+</body>
+</html>

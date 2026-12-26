@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skills · Agent Dashboard</title>
+<style>
+  /* Colours, sidebar, side panel and canvas are in nav.js. */
+  #sub { grid-area: 1 / 2; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.75rem 1.25rem; }
+  #sub .toggle { margin-left: auto; }
+  #sub input, #sub select { height: 2.15rem; padding: 0 0.65rem; border: 1px solid var(--line); border-radius: 6px; background-color: var(--surface); color: var(--text); font: inherit; }
+  #sub input { width: 18rem; min-width: 0; }
+  #sub input::placeholder { color: var(--muted); }
+  #canvas, #canvas .stage { height: 100%; }
+  .skills h2 { padding: 0 0.65rem 0.3rem; font-size: 1rem; font-weight: 400; color: var(--muted); }
+  .skills section + section { margin-top: 1.5rem; }
+  .skills li button { display: grid; grid-template-columns: 18rem minmax(0, 1fr) 4rem; gap: 1rem; width: 100%; padding: 0.42rem 0.65rem; border-radius: 6px; }
+  .skills li button[aria-expanded="true"] { background: var(--tint); box-shadow: inset 0 0 0 1.5px var(--accent); }
+  .skills li span + span { color: var(--muted); }
+  .skills .num { text-align: right; }
+  #none { padding: 1rem 1.25rem; }
+  @media (hover: hover) and (pointer: fine) { .skills li button:hover { background: var(--tint); } }
+  @media (pointer: coarse) { #sub input, #sub select { min-height: 44px; } }
+  @media (max-width: 760px) {
+    #sub { grid-area: 2 / 1; padding: 0.75rem 1rem; } #sub input { flex: 1 1 100%; }
+    .skills li button { grid-template-columns: minmax(0, 1fr) auto; } .skills li span:nth-child(2) { display: none; }
+  }
+</style>
+</head>
+<body>
+<script nonce="{{NONCE}}" src="/nav.js"></script>
+<div id="sub" role="search">
+  <h1 class="sr">Skills</h1>
+  <input id="find" type="search" autocomplete="off" spellcheck="false" aria-label="Search skills" placeholder="Search skills…" data-test-id="skills-search">
+  <select id="area" aria-label="Area (guessed)" data-test-id="skills-area"><option value="">All areas</option><option value="FE">Front end</option><option>Mobile</option><option value="BE">Back end</option><option>Infra</option><option>General</option></select>
+  <button type="button" class="btn quiet" id="unused" data-test-id="skills-show-unused" hidden></button>
+  <p class="empty" id="status" role="status">Loading…</p>
+  <div class="toggle" role="group" aria-label="View"><button type="button" data-mode="canvas" data-test-id="view-canvas">Canvas</button><button type="button" data-mode="list" data-test-id="view-list">List</button></div>
+</div>
+<main id="body" tabindex="-1">
+  <p class="empty" id="none" hidden>No skill matches. Try a shorter word.</p>
+  <div id="canvas" hidden></div>
+  <div class="skills" id="list" hidden></div>
+</main>
+<script nonce="{{NONCE}}" src="/md.js"></script>
+<script nonce="{{NONCE}}">
+const { $, $$, el, put, set, count, sync, md } = Dash;
+let skills = [], loaded = false;
+let mode = 'canvas', skillName = null, pick = '', showUnused = false;
+
+const query = () => $('#find').value.trim().toLowerCase();
+const inArea = (s) => !$('#area').value || s.areas.includes($('#area').value);
+// Unused skills stay out of the way until they are asked for or searched for.
+const found = () => skills.filter((s) => inArea(s) && `${s.name} ${s.description}`.toLowerCase().includes(query()) && (s.uses || showUnused || query()));
+const AREAS = { FE: 'Front end', BE: 'Back end' };
+
+// Sources with their skills, most used first.
+function sources(list) {
+  const uses = (items) => items.reduce((sum, s) => sum + s.uses, 0);
+  return Object.entries(Object.groupBy(list, (s) => s.source)).map(([name, items]) => ({ name, items, tools: new Set(items.flatMap((s) => s.tools)) }))
+    .sort((a, b) => uses(b.items) - uses(a.items) || b.items.length - a.items.length);
+}
+// The skills in the order they are listed, for Previous and Next.
+const order = () => { const list = sources(found()).flatMap((g) => g.items); return list.some((s) => s.name === skillName) ? list : sources(skills).flatMap((g) => g.items); };
+
+/* ---------- The address: #skills/<view>/<skill> ---------- */
+const address = () => `#skills/${mode}${skillName ? `/${encodeURIComponent(skillName)}` : ''}`;
+function readAddress() {
+  const [, view, ...name] = location.hash.slice(1).split('/');
+  mode = view === 'list' ? 'list' : 'canvas';
+  try { skillName = decodeURIComponent(name.join('/')) || null; } catch { skillName = null; }
+}
+function change(act) {
+  act();
+  render();
+  if (location.hash !== address()) history.pushState(null, '', address());
+}
+
+/* ---------- Canvas ---------- */
+const canvas = Dash.makeCanvas({ onHover: light });
+$('#canvas').append(canvas.stage);
+
+// Tools -> sources -> skills.
+function skillGraph(groups) {
+  const H = 32, G = 8, nodes = [], wires = [];
+  let y = 0;
+  const choice = (id) => ({ testId: `skills-pick-${id.replace(/[^a-zA-Z0-9]+/g, '-')}`, attrs: { 'aria-pressed': pick === id }, onclick: () => change(() => { pick = pick === id ? '' : id; }) });
+  for (const g of groups) {
+    const h = g.items.length * (H + G) - G, id = `src-${g.name}`;
+    // Beside the first skills of a long list, so that it is not lost far down.
+    nodes.push({ id, x: 330, y: y + Math.min(h / 2, 200) - H / 2, w: 200, h: H, cls: 'leaf', text: g.name, title: `${g.name}: ${count(g.items.length, 'skill')}`, ...choice(id) });
+    g.items.forEach((s, i) => {
+      nodes.push({ id: `k-${s.name}`, x: 710, y: y + i * (H + G), w: 260, h: H, cls: `leaf${s.uses ? '' : ' unused'}`, text: s.name, num: s.uses ? `${s.uses}×` : '', title: s.name, testId: `skills-canvas-${s.name}`, attrs: { 'data-skill': s.name, 'aria-expanded': skillName === s.name }, onclick: () => openSkill(s.name) });
+      wires.push([id, `k-${s.name}`, '']);
+    });
+    y += h + 30;
+  }
+  const tools = [...new Set(skills.flatMap((s) => s.tools))].filter((t) => groups.some((g) => g.tools.has(t)));
+  const pitch = Math.max(H + G, Math.min(110, (y - 30) / tools.length)), tall = y > 2000, top = tall ? 0 : (y - 30 - pitch * tools.length) / 2;
+  tools.forEach((t, i) => {
+    const id = `t-${t}`;
+    nodes.push({ id, x: 0, y: top + pitch * (i + 0.5) - H / 2, w: 150, h: H, cls: 'root', text: t, ...choice(id) });
+    for (const g of groups) if (g.tools.has(t)) wires.push([id, `src-${g.name}`, '']);
+  });
+  // Reading and Tab order: tools, sources, skills.
+  return { nodes: nodes.sort((a, b) => a.x - b.x || a.y - b.y), wires, caps: [] };
+}
+// Everything that belongs to one node: a tool's sources and skills, or a skill's source and tools.
+function family(id) {
+  const set = new Set([id]), kind = id[0];
+  for (const g of sources(found())) {
+    const src = `src-${g.name}`, own = g.items.find((s) => id === `k-${s.name}`);
+    if (id !== src && !own && !(kind === 't' && g.tools.has(id.slice(2)))) continue;
+    set.add(src);
+    if (kind !== 't') for (const t of own ? own.tools : g.tools) set.add(`t-${t}`);
+    if (kind !== 'k') for (const s of g.items) if (kind !== 't' || s.tools.includes(id.slice(2))) set.add(`k-${s.name}`);
+  }
+  return set;
+}
+function light(hover) {
+  const lit = hover || pick ? family(hover || pick) : new Set(), kept = pick ? family(pick) : null, { graph, wires } = canvas;
+  graph.wires.forEach(([a, b], i) => wires.children[i]?.classList.toggle('lit', lit.has(a) && lit.has(b)));
+  wires.classList.toggle('picked', !!kept);
+  for (const n of graph.nodes) canvas.find(n.id).classList.toggle('dim', !!kept && !kept.has(n.id));
+}
+
+/* ---------- List ---------- */
+function drawList(groups) {
+  sync($('#list'), groups, (g) => g.name, () => { const section = el('section'); section.append(el('h2'), el('ul')); return section; }, (section, g) => {
+    put(section.children[0], g.name);
+    sync(section.children[1], g.items, (s) => s.name, (s) => {
+      const li = el('li'), button = el('button');
+      button.type = 'button';
+      button.dataset.skill = s.name;
+      button.dataset.testId = `skills-open-${s.name}`;
+      button.onclick = () => openSkill(s.name);
+      button.append(el('span', 'cut', s.name), el('span', 'cut', s.description), el('span', 'num', s.uses ? `${s.uses}×` : 'Unused'));
+      button.firstChild.title = s.name;
+      li.append(button);
+      return li;
+    }, (li, s) => set(li.firstChild, { 'aria-expanded': skillName === s.name }));
+  });
+}
+
+/* ---------- Side panel ---------- */
+const picked = () => $(`#body ${mode === 'list' ? '#list' : '#canvas'} [data-skill="${CSS.escape(skillName || '')}"]`);
+const panel = Dash.makePanel({
+  noun: 'skill',
+  testIds: { panel: 'details-panel', close: 'details-close', body: 'details-body' },
+  onStep(by) {
+    const list = order(), next = list[list.findIndex((s) => s.name === skillName) + by];
+    if (next) { change(() => { skillName = next.name; }); revealPicked(); }
+  },
+  onClose() {
+    const node = picked();
+    shown = null;
+    if (skillName) change(() => { skillName = null; });
+    node?.focus({ preventScroll: true });
+  },
+});
+const meta = el('p', 'num'), about = el('p'), works = el('p'), text = el('div', 'md');
+panel.head.append(meta);
+for (const [title, content] of [['What it does', about], ['Works in', works], ['Instructions', text]]) {
+  const section = el('section');
+  section.append(el('h3', '', title), content);
+  panel.body.append(section);
+}
+let shown = null;
+async function showSkill(s) {
+  const list = order();
+  panel.show(list.indexOf(s), list.length, s.name);
+  if (shown === s.name) return;
+  shown = s.name;
+  put(meta, `${s.uses ? `Used ${count(s.uses, 'time')} in Claude Code` : 'Never used in Claude Code'} · ${s.areas.map((a) => AREAS[a] || a).join(', ')} · ${s.source}`);
+  put(about, s.description || 'No description.');
+  put(works, s.tools.join(', '));
+  md(text, 'Loading…');
+  panel.body.scrollTop = 0;
+  let body;
+  try {
+    const res = await fetch(`/api/skill?id=${s.id}`);
+    if (!res.ok) throw new Error(res.status);
+    // The frontmatter repeats what the panel already shows.
+    body = (await res.text()).replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, '');
+  } catch (e) {
+    body = `Could not read this skill (${e.message}). Reload the page.`;
+  }
+  // Another skill may have been opened while this one was loading.
+  if (shown === s.name) md(text, body);
+}
+function openSkill(name) { change(() => { skillName = skillName === name ? null : name; }); revealPicked(); }
+function revealPicked() {
+  if (!skillName) return;
+  if (mode === 'canvas') canvas.reveal(`k-${skillName}`); else picked()?.scrollIntoView({ block: 'nearest' });
+}
+
+function render() {
+  if (!loaded) return;
+  const groups = sources(found()), rest = skills.filter((s) => !s.uses && inArea(s)).length, focused = document.activeElement;
+  const skill = skills.find((s) => s.name === skillName);
+  if (!skill) skillName = null;
+  $('#unused').hidden = !rest;
+  put($('#unused'), showUnused ? 'Stop showing unused' : `Show ${rest} unused`);
+  set($('#unused'), { 'aria-pressed': showUnused });
+  for (const b of $$('#sub [data-mode]')) set(b, { 'aria-pressed': b.dataset.mode === mode });
+  $('#none').hidden = !!groups.length;
+  $('#canvas').hidden = !groups.length || mode !== 'canvas';
+  $('#list').hidden = !groups.length || mode !== 'list';
+  $('#body').className = mode === 'list' ? 'page scroll' : '';
+  if (groups.length && mode === 'canvas') { canvas.draw(skillGraph(groups)); light(); }
+  if (groups.length && mode === 'list') drawList(groups);
+  if (focused !== document.activeElement && focused.isConnected) focused.focus({ preventScroll: true });
+  if (skill) showSkill(skill); else panel.close();
+}
+
+// A new search or filter changes the graph's size, so it is fitted again.
+for (const id of ['find', 'area']) $(`#${id}`).oninput = () => { pick = ''; canvas.reset(); render(); };
+$('#unused').onclick = () => { showUnused = !showUnused; canvas.reset(); render(); };
+for (const b of $$('#sub [data-mode]')) b.onclick = () => change(() => { mode = b.dataset.mode; });
+Dash.onKeys(panel, (key, e) => {
+  if (mode === 'canvas' && canvas.key(e)) return;
+  if (key === 'j' || key === 'k') Dash.walk($$(`${mode === 'list' ? '#list' : '#canvas'} [data-skill]`), key === 'j' ? 1 : -1);
+  else if (key === 'v') change(() => { mode = mode === 'list' ? 'canvas' : 'list'; });
+  else if (key === 'n') location.href = '/#new';
+  else if (key === '/') $('#find').focus();
+  else return false;
+});
+addEventListener('popstate', () => { readAddress(); render(); });
+
+if (location.hash === '#search') $('#find').focus();
+readAddress();
+fetch('/api/skills').then((res) => { if (!res.ok) throw new Error(res.status); return res.json(); }).then((data) => {
+  skills = data;
+  loaded = true;
+  render();
+  history.replaceState(null, '', address());
+  put($('#status'), '');
+}).catch((e) => put($('#status'), `Could not load skills: ${e.message}. Reload the page.`));
+</script>
+</body>
+</html>

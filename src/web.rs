@@ -1,0 +1,851 @@
+//! The two pages and the API of the Sessions page.
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    extract::{Query, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    routing::{any, get, post},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    asks::{self, Refused},
+    auth::{Access, same},
+    files,
+    history::Ask,
+    js,
+    live::LiveReader,
+    opencode::Opencode,
+    refs::{self, List},
+    runs::{Histories, Live, Scan, Scanner, Session},
+    stop,
+    terminals::{Start, Terminal, Terminals, Tool},
+};
+
+const MAX_BODY: usize = 64 * 1024;
+/// Of a hook. More than what is held, because a refused body shows as an error in the terminal.
+const MAX_HOOK: usize = 16 * 1024 * 1024;
+const BODY_TIME: Duration = Duration::from_secs(30);
+const MAX_LISTS: usize = 20;
+const MAX_PROMPT: usize = 12_000; // a Windows command line holds 32,767 characters, and quotes are escaped
+
+pub struct Sessions {
+    /// Only the Sessions page gets this, so only that page can open a session, a folder or a file. New on every start.
+    token: String,
+    /// The folder of Claude Code.
+    claude: PathBuf,
+    terminals: Arc<Terminals>,
+    live: LiveReader,
+    scanner: Mutex<Scanner>,
+    opencode: Mutex<Opencode>,
+    /// The References list last sent for each session, so that a place in it means what the page shows.
+    lists: Mutex<Vec<(String, Arc<List>)>>,
+    histories: Mutex<Histories>,
+}
+
+type App = Arc<Sessions>;
+type Pairs = Query<Vec<(String, String)>>;
+type Reply = (StatusCode, String);
+
+pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
+    let home = std::env::home_dir().unwrap_or_default();
+    // OPENCODE_DB_PATH replaces the database in tests.
+    let db = std::env::var_os("OPENCODE_DB_PATH")
+        .filter(|p| !p.is_empty())
+        .map_or_else(
+            || home.join(".local/share/opencode/opencode.db"),
+            PathBuf::from,
+        );
+    let app = Arc::new(Sessions {
+        token,
+        claude: home.join(".claude"),
+        terminals,
+        live: LiveReader::claude(),
+        scanner: Mutex::default(),
+        opencode: Mutex::new(Opencode::new(db)),
+        lists: Mutex::default(),
+        histories: Mutex::default(),
+    });
+    let asset = |content_type: &'static str, body: &'static str| {
+        get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) })
+    };
+    const SCRIPT: &str = "text/javascript; charset=utf-8";
+    // Addresses of the removed pages.
+    let moved = || any(|| async { (StatusCode::FOUND, [(header::LOCATION, "/")]) });
+    Router::new()
+        .route("/", get(sessions_page))
+        .route(
+            "/skills",
+            get(|| async { page(include_str!("../public/skills.html"), "") }),
+        )
+        .route("/nav.js", asset(SCRIPT, include_str!("../public/nav.js")))
+        .route(
+            "/history.js",
+            asset(SCRIPT, include_str!("../public/history.js")),
+        )
+        .route("/refs.js", asset(SCRIPT, include_str!("../public/refs.js")))
+        .route("/draw.js", asset(SCRIPT, include_str!("../public/draw.js")))
+        .route("/md.js", asset(SCRIPT, include_str!("../public/md.js")))
+        .route("/term.js", asset(SCRIPT, include_str!("../public/term.js")))
+        .route(
+            "/vendor/xterm.js",
+            asset(SCRIPT, include_str!("../static/vendor/xterm.js")),
+        )
+        .route(
+            "/vendor/addon-fit.js",
+            asset(SCRIPT, include_str!("../static/vendor/addon-fit.js")),
+        )
+        .route(
+            "/vendor/xterm.css",
+            asset(
+                "text/css; charset=utf-8",
+                include_str!("../static/vendor/xterm.css"),
+            ),
+        )
+        .route("/runs", moved())
+        // The page of the first version, with one terminal.
+        .route("/terminal", moved())
+        .route("/variants/{*rest}", moved())
+        .route("/api/runs", get(runs))
+        .route("/api/run", get(run))
+        .route("/api/session", get(session))
+        .route("/api/refs", get(references))
+        .route("/api/history", get(history))
+        .route("/api/file", get(file))
+        .route("/api/open-session", any(post_session))
+        .route("/api/stop", any(post_stop))
+        .route("/api/close-session", any(post_close))
+        .route("/api/answer", any(post_answer))
+        .route(asks::HOOK_PATH, post(hold_prompt))
+        .route("/api/open-folder", any(post_folder))
+        .route("/api/open-file", any(post_file))
+        .with_state(app)
+}
+
+pub struct Gate {
+    pub port: u16,
+    pub access: Arc<Access>,
+}
+
+/// In front of every address.
+pub async fn guard(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> Response {
+    let api = request.uri().path().starts_with("/api/");
+    let mut response = match admit(&gate, &request, api) {
+        Ok(()) => next.run(request).await,
+        Err(mut refused) => {
+            // A client that never reads its answers cannot keep a connection.
+            let close = HeaderValue::from_static("close");
+            refused.headers_mut().insert(header::CONNECTION, close);
+            *refused
+        }
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if api {
+        headers.insert(
+            "cross-origin-resource-policy",
+            HeaderValue::from_static("same-origin"),
+        );
+    }
+    response
+}
+
+/// Err holds the answer to a request that goes no further.
+fn admit(gate: &Gate, request: &Request, api: bool) -> Result<(), Box<Response>> {
+    let refuse = |response: Response| Err(Box::new(response));
+    // An unreadable value is not the same as a missing one, so it becomes "".
+    let text = |name| {
+        let value = request.headers().get(name);
+        value.map(|v| v.to_str().unwrap_or(""))
+    };
+    let path = request.uri().path();
+    let read = matches!(*request.method(), Method::GET | Method::HEAD);
+    // The Host check stops a web page from reaching this through DNS rebinding.
+    let port = gate.port;
+    let own = format!("127.0.0.1:{port}");
+    if text("host") != Some(&own) {
+        // Another program can answer for "localhost" on [::1], so only 127.0.0.1 is used.
+        if text("host") == Some(&format!("localhost:{port}")) && read && !api {
+            let to = [(header::LOCATION, format!("http://{own}{path}"))];
+            return refuse((StatusCode::FOUND, to).into_response());
+        }
+        return refuse(StatusCode::FORBIDDEN.into_response());
+    }
+
+    if path == "/ws/dash" {
+        // Not for a browser, which always sends an Origin with this kind of request.
+        let known = text("origin").is_none()
+            && text(crate::DASH_CODE).is_some_and(|code| gate.access.redeem_dash(code));
+        return if known {
+            Ok(())
+        } else {
+            refuse(StatusCode::UNAUTHORIZED.into_response())
+        };
+    }
+
+    if path == asks::HOOK_PATH && text("origin").is_none() {
+        // hold_prompt checks the secret, which works for nothing else.
+        return Ok(());
+    }
+
+    let mut cookies = request.headers().get_all(header::COOKIE).iter();
+    let known = cookies.any(|c| c.to_str().is_ok_and(|c| gate.access.known(c)));
+    if path == "/login" && read {
+        let query = request.uri().query().unwrap_or("");
+        let code = query.split('&').find_map(|p| p.strip_prefix("code="));
+        let to = [(header::LOCATION, "/"), (header::CACHE_CONTROL, "no-store")];
+        if known {
+            return refuse((StatusCode::FOUND, to).into_response());
+        }
+        if code.is_some_and(|code| gate.access.redeem(code)) {
+            let cookie = [(header::SET_COOKIE, gate.access.cookie())];
+            return refuse((StatusCode::FOUND, to, cookie).into_response());
+        }
+    }
+    if !known {
+        return refuse(not_logged_in(api));
+    }
+
+    // These stop another site from calling or embedding the API.
+    // A POST has its own Origin check, with a message for the page.
+    let own_origin = text("origin").is_none_or(|o| o.strip_prefix("http://") == Some(&own));
+    let own_site = matches!(text("sec-fetch-site"), None | Some("same-origin" | "none"));
+    if api && request.method() != Method::POST && !(own_origin && own_site) {
+        return refuse(StatusCode::FORBIDDEN.into_response());
+    }
+    Ok(())
+}
+
+fn not_logged_in(api: bool) -> Response {
+    let uncached = [(header::CACHE_CONTROL, "no-store")];
+    if api {
+        let body = Json(json!({ "message": "Log in first." }));
+        return (StatusCode::UNAUTHORIZED, uncached, body).into_response();
+    }
+    let headers = [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
+    ];
+    let html = include_str!("../public/login.html").replacen(
+        "{{LINK_COMMAND}}",
+        "agent-dashboard-rs --link",
+        1,
+    );
+    (StatusCode::UNAUTHORIZED, uncached, headers, html).into_response()
+}
+
+async fn sessions_page(State(app): State<App>) -> Response {
+    page(include_str!("../public/index.html"), &app.token)
+}
+
+fn page(html: &str, token: &str) -> Response {
+    let Ok(nonce) = crate::new_token() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    // Only the scripts in our own files run: those carry the nonce, which is new for every answer.
+    // The pages set inline styles.
+    let policy = format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
+    // Not cached and not framed: the token stays current, and no other site can lay this page under a click.
+    let headers: [(HeaderName, &str); 3] = [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::CONTENT_SECURITY_POLICY, &policy),
+    ];
+    let html = html
+        .replace("{{NONCE}}", &nonce)
+        .replacen("{{OPEN_TOKEN}}", token, 1);
+    (headers, html).into_response()
+}
+
+/// Runs file and database work outside the threads that serve requests.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
+impl Sessions {
+    /// Claude Code only.
+    async fn scan(self: &Arc<Self>) -> Scan {
+        let live = self.live.read().await;
+        self.scan_with(live).await
+    }
+
+    async fn scan_with(self: &Arc<Self>, live: Arc<Live>) -> Scan {
+        let app = self.clone();
+        blocking(move || {
+            // A panic while parsing leaves the cache usable: entries are added whole.
+            let mut scanner = app.scanner.lock().unwrap_or_else(|e| e.into_inner());
+            scanner.scan(&app.claude.join("projects"), js::now(), &live)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Everything that is listed, with the terminals that run here.
+    async fn sessions(self: &Arc<Self>) -> Vec<Session> {
+        let live = self.live.read().await;
+        let mut sessions = self.scan_with(live.clone()).await.sessions;
+        sessions.extend(self.opencode(|o| o.sessions(js::now())).await);
+        self.terminals.show(&mut sessions, &live);
+        sessions
+    }
+
+    async fn opencode<T: Default + Send + 'static>(
+        self: &Arc<Self>,
+        read: impl FnOnce(&mut Opencode) -> T + Send + 'static,
+    ) -> T {
+        let app = self.clone();
+        blocking(move || read(&mut app.opencode.lock().unwrap_or_else(|e| e.into_inner())))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// A file is named by session, agent and its place in that agent's list. A path in the request is never used.
+    async fn recorded(self: &Arc<Self>, session: &str, agent: &str, index: &str) -> Option<String> {
+        let at: usize = index.parse().ok()?;
+        if index.len() > 6 || at.to_string() != index {
+            return None;
+        }
+        let scan = self.scan().await;
+        scan.exact(agent, session)?.files().get(at).cloned()
+    }
+
+    /// The References list, and for opencode the rest of the answer of /api/refs.
+    async fn list_refs(self: &Arc<Self>, session: &str) -> Option<(Arc<List>, Option<Value>)> {
+        let known = self.scan().await.refs(session).cloned();
+        let (extras, sources) = match known {
+            Some(sources) => (None, sources),
+            None => {
+                let id = session.to_string();
+                let found = self.opencode(move |o| o.extras(&id, js::now())).await;
+                found.map(|(extras, sources)| (Some(extras), sources))?
+            }
+        };
+        let list = Arc::new(blocking(move || refs::references(&sources)).await?);
+        let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        lists.retain(|(id, _)| id != session);
+        lists.push((session.into(), list.clone()));
+        if lists.len() > MAX_LISTS {
+            lists.remove(0);
+        }
+        Some((list, extras))
+    }
+
+    /// The file that a request names by session and place: in an agent's list, or in the References list.
+    /// There `id` must match too, as that list changes order.
+    async fn named(self: &Arc<Self>, text: impl Fn(&str) -> Option<String>) -> Option<Named> {
+        let get = |name| text(name).unwrap_or_default();
+        let session = get("session");
+        let Some(place) = text("ref") else {
+            let (agent, index) = (get("agent"), get("file"));
+            return Some(Named::Written(
+                self.recorded(&session, &agent, &index).await?,
+            ));
+        };
+        let at: usize = place.parse().ok()?;
+        if place.len() > 6 || at.to_string() != place {
+            return None;
+        }
+        let id = get("id");
+        let known = {
+            let lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lists = lists.iter();
+            lists.find(|(id, _)| *id == session).map(|l| l.1.clone())
+        };
+        let list = match known {
+            Some(list) => list,
+            None => self.list_refs(&session).await?.0,
+        };
+        list.file(at, &id)?;
+        Some(Named::Listed(list, at))
+    }
+}
+
+enum Named {
+    /// The path of a file that an agent wrote.
+    Written(String),
+    /// A place in the References list.
+    Listed(Arc<List>, usize),
+}
+
+impl Named {
+    fn path(&self) -> &str {
+        match self {
+            Self::Written(path) => path,
+            Self::Listed(list, at) => &list.items[*at].path,
+        }
+    }
+
+    fn shown(&self) -> Option<files::Shown> {
+        match self {
+            Self::Written(path) => files::previewable(path),
+            Self::Listed(list, at) => list.shown(&list.items[*at]),
+        }
+    }
+}
+
+async fn runs(State(app): State<App>) -> Response {
+    #[derive(Serialize)]
+    struct Body {
+        sessions: Vec<Session>,
+    }
+    let mut sessions = app.sessions().await;
+    sessions.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+    Json(Body { sessions }).into_response()
+}
+
+fn param<'a>(query: &'a Pairs, name: &str) -> &'a str {
+    let found = query.iter().find(|(key, _)| key == name);
+    found.map_or("", |(_, value)| value)
+}
+
+async fn run(State(app): State<App>, query: Pairs) -> Response {
+    let scan = app.scan().await;
+    // Looked up by id in the listed set, never by path.
+    let (id, session) = (param(&query, "id"), param(&query, "session"));
+    let Some(detail) = scan.detail(id, session).cloned() else {
+        let (id, session) = (id.to_string(), session.to_string());
+        let found = app.opencode(move |o| {
+            let (prompt, report) = o.run(&id, &session, js::now())?;
+            Some(json!({ "id": id, "prompt": prompt, "report": report, "files": [] }))
+        });
+        return found.await.map_or_else(
+            || StatusCode::NOT_FOUND.into_response(),
+            |body| Json(body).into_response(),
+        );
+    };
+    let body = blocking(move || {
+        let files = detail.files().iter().map(|f| {
+            let preview = files::previewable(f).map(|p| p.preview);
+            json!({ "name": js::basename(f), "path": f, "preview": preview })
+        });
+        let files: Vec<Value> = files.collect();
+        json!({ "id": detail.id, "prompt": detail.prompt(), "report": detail.report(), "files": files })
+    });
+    match body.await {
+        Some(body) => Json(body).into_response(),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn session(State(app): State<App>, query: Pairs) -> Response {
+    let id = param(&query, "id").to_string();
+    let chat = match app.scan().await.chat(&id) {
+        Some(chat) => Some(chat),
+        None => app.opencode(move |o| o.chat(&id, js::now())).await,
+    };
+    chat.map_or_else(
+        || StatusCode::NOT_FOUND.into_response(),
+        |chat| Json(chat).into_response(),
+    )
+}
+
+async fn references(State(app): State<App>, query: Pairs) -> Response {
+    let id = param(&query, "session").to_string();
+    let body = match app.list_refs(&id).await {
+        Some((list, extras)) => {
+            let mut body = extras.unwrap_or_else(|| json!({ "skills": list.skills }));
+            body["items"] = json!(list.items);
+            Some(body)
+        }
+        None => None,
+    };
+    body.map_or_else(
+        || StatusCode::NOT_FOUND.into_response(),
+        |body| Json(body).into_response(),
+    )
+}
+
+/// The steps of a main chat (without `agent`) or a sub-agent, newest first, or with `step` the details of one.
+async fn history(State(app): State<App>, query: Pairs) -> Response {
+    let get = |name| param(&query, name).to_string();
+    let (session, agent, step) = (get("session"), get("agent"), get("step"));
+    let some = |name| Some(get(name)).filter(|id| !id.is_empty());
+    let ask = Ask {
+        before: some("before"),
+        through: some("through"),
+    };
+    // Found by id among what is listed, never by path.
+    let body = match app.scan().await.log(&session, &agent) {
+        Some(log) => {
+            let app = app.clone();
+            let read = move || {
+                let mut known = app.histories.lock().unwrap_or_else(|e| e.into_inner());
+                if step.is_empty() {
+                    let page = known.page(&log.file, log.main, log.status, &ask);
+                    return page.map(|page| json!(page));
+                }
+                let found = known.detail(&log.file, log.main, &step);
+                found.map(|found| json!(found))
+            };
+            blocking(read).await.flatten()
+        }
+        None => {
+            let read = move |o: &mut Opencode| {
+                let now = js::now();
+                if step.is_empty() {
+                    let page = o.history(&session, &agent, &ask, now);
+                    return page.map(|page| json!(page));
+                }
+                let found = o.step(&session, &agent, &step, now);
+                found.map(|found| json!(found))
+            };
+            app.opencode(read).await
+        }
+    };
+    body.map_or_else(
+        || StatusCode::NOT_FOUND.into_response(),
+        |body| Json(body).into_response(),
+    )
+}
+
+async fn file(State(app): State<App>, query: Pairs) -> Response {
+    let text = |name: &str| {
+        let found = query.iter().find(|(key, _)| key == name);
+        found.map(|(_, value)| value.clone())
+    };
+    let Some(known) = app.named(text).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let read = move || {
+        let shown = known.shown()?;
+        Some((shown.content_type, std::fs::read(shown.real).ok()?))
+    };
+    let Some((content_type, body)) = blocking(read).await.flatten() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Written by an agent, so untrusted: no scripts, no network, and no use by other sites.
+    let headers = [
+        (header::CONTENT_TYPE, content_type),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'",
+        ),
+        (header::CACHE_CONTROL, "no-store"),
+    ];
+    (headers, body).into_response()
+}
+
+/// Every POST address starts a program, so every check must pass before the body is read.
+async fn guarded(
+    token: &str,
+    method: Method,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Value, Reply> {
+    let fail = |status, message: &str| Err((status, message.to_string()));
+    let text = |name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    };
+    if method != Method::POST {
+        return fail(StatusCode::METHOD_NOT_ALLOWED, "POST only.");
+    }
+    if text("origin") != format!("http://{}", text("host")) {
+        return fail(StatusCode::FORBIDDEN, "Wrong origin.");
+    }
+    if !same(text("x-open-token"), token) {
+        return fail(
+            StatusCode::FORBIDDEN,
+            "The dashboard was restarted. Reload this page and try again.",
+        );
+    }
+    let kind = text("content-type").split(';').next().unwrap_or("");
+    if !kind.eq_ignore_ascii_case("application/json") {
+        return fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "JSON only.");
+    }
+    let bytes = match tokio::time::timeout(BODY_TIME, to_bytes(body, MAX_BODY)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return fail(StatusCode::PAYLOAD_TOO_LARGE, "Too large."),
+        Err(_) => return fail(StatusCode::REQUEST_TIMEOUT, "Too slow."),
+    };
+    serde_json::from_slice(&bytes).or_else(|_| fail(StatusCode::BAD_REQUEST, "Bad JSON."))
+}
+
+fn answer((status, message): Reply) -> Response {
+    // An unread body would otherwise keep the connection busy.
+    let headers = [(header::CONNECTION, "close")];
+    (status, headers, Json(json!({ "message": message }))).into_response()
+}
+
+async fn post_session(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let opened = match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => open_session(&app, &body).await,
+        Err(refused) => Err(refused),
+    };
+    started(opened)
+}
+
+fn started(result: Result<Arc<Terminal>, Reply>) -> Response {
+    match result {
+        Ok(terminal) => Json(json!({ "terminal": terminal.id })).into_response(),
+        Err(refused) => answer(refused),
+    }
+}
+
+async fn post_folder(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    answer(match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => open_folder(&app, &body).await,
+        Err(refused) => refused,
+    })
+}
+
+async fn post_file(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    answer(match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => open_file(&app, &body).await,
+        Err(refused) => refused,
+    })
+}
+
+async fn post_stop(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    answer(match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => stop_work(&app, &body).await,
+        Err(refused) => refused,
+    })
+}
+
+/// Stops one sub-agent, or the main chat if none is named. Only of a session whose terminal is here.
+async fn stop_work(app: &App, body: &Value) -> Reply {
+    let sessions = app.sessions().await;
+    let known = sessions.into_iter().find(|s| body["session"] == *s.id);
+    let shown = known.as_ref().and_then(|s| s.terminal.as_ref());
+    let terminal = shown.and_then(|t| app.terminals.running(&t.id));
+    let (Some(session), Some(terminal)) = (known, terminal) else {
+        let message = "That session does not run in this app.";
+        return (StatusCode::NOT_FOUND, message.into());
+    };
+    let agent = match &body["agent"] {
+        Value::Null => None,
+        id => match session.agents.iter().position(|a| *id == *a.id) {
+            Some(at) => Some(at),
+            None => return (StatusCode::NOT_FOUND, "Unknown sub-agent.".into()),
+        },
+    };
+    let works = agent.map_or(session.main_working, |at| session.agents[at].runs());
+    if !works {
+        let message = "Nothing sent: it is not working now.";
+        return (StatusCode::CONFLICT, message.into());
+    }
+    // On its own, so that a page that goes away does not leave the keys half pressed.
+    let work = tokio::spawn(async move {
+        let agent = agent.map(|at| &session.agents[at]);
+        stop::stop(&terminal, &session, agent).await
+    });
+    match work.await {
+        Ok(Ok(done)) => (StatusCode::OK, done),
+        Ok(Err(why)) => (StatusCode::CONFLICT, why),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn post_close(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    answer(match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => close_session(&app, &body).await,
+        Err(refused) => refused,
+    })
+}
+
+/// Ends claude or opencode in a terminal of this server. It is named by terminal, not by session:
+/// Claude Code can go on to another session in the same terminal.
+async fn close_session(app: &App, body: &Value) -> Reply {
+    let terminal = app
+        .terminals
+        .running(body["terminal"].as_str().unwrap_or(""));
+    let Some(terminal) = terminal.filter(|t| t.tool != Tool::Shell) else {
+        let message = "That session does not run in this app.";
+        return (StatusCode::NOT_FOUND, message.into());
+    };
+    // On its own, so that a page that goes away does not leave it half closed.
+    match tokio::spawn(async move { terminal.end().await }).await {
+        Ok(true) => (StatusCode::OK, "Session closed.".into()),
+        Ok(false) => {
+            let message = "It did not end. Try again, or end it in its terminal.";
+            (StatusCode::INTERNAL_SERVER_ERROR, message.into())
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// The hook of a claude in a terminal here. The answer waits until the user gives one in the app.
+/// An empty answer decides nothing: then only the terminal asks.
+async fn hold_prompt(State(app): State<App>, headers: HeaderMap, body: Body) -> Response {
+    let close = [(header::CONNECTION, "close")];
+    let secret = headers.get(asks::SECRET_HEADER);
+    let secret = secret.and_then(|v| v.to_str().ok()).unwrap_or("");
+    let Some(terminal) = app.terminals.by_secret(secret) else {
+        return (StatusCode::UNAUTHORIZED, close).into_response();
+    };
+    let read = tokio::time::timeout(BODY_TIME, to_bytes(body, MAX_HOOK)).await;
+    let input = read.ok().and_then(Result::ok);
+    let input = input.filter(|bytes| bytes.len() <= asks::MAX_INPUT);
+    let input = input.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let place = app.terminals.holding.try_acquire();
+    let reply = match (input, place) {
+        (Some(input), Ok(_place)) => match terminal.asks.hold(input) {
+            Some(waiting) => waiting.answer().await,
+            None => None,
+        },
+        _ => None,
+    };
+    match reply {
+        Some(reply) => (close, Json(reply)).into_response(),
+        None => close.into_response(),
+    }
+}
+
+async fn post_answer(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    answer(match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => answer_prompt(&app, body).await,
+        Err(refused) => refused,
+    })
+}
+
+/// Answers a prompt of claude or opencode with the numbers of the choices. Nothing is typed.
+async fn answer_prompt(app: &App, body: Value) -> Reply {
+    let terminal = body["terminal"].as_str().unwrap_or("");
+    let Some(terminal) = app.terminals.running(terminal) else {
+        let message = "That session does not run in this app.";
+        return (StatusCode::NOT_FOUND, message.into());
+    };
+    if terminal.tool == Tool::Claude {
+        terminal.asks.settle(&*app.live.fresh().await);
+    }
+    // On its own, so that a page that goes away does not leave it half sent.
+    let work = tokio::spawn(async move {
+        let id = body["ask"].as_str().unwrap_or("");
+        terminal.answer(id, &body["choice"]).await
+    });
+    match work.await {
+        Ok(Ok(())) => (StatusCode::OK, "Answered.".into()),
+        Ok(Err(Refused::Gone)) => {
+            let message = "Nothing sent: that prompt does not wait any more.";
+            (StatusCode::CONFLICT, message.into())
+        }
+        Ok(Err(Refused::Choice)) => {
+            let message = "Nothing sent: choose an answer for each question.";
+            (StatusCode::BAD_REQUEST, message.into())
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
+    let fail = |status, message: &str| Err((status, message.to_string()));
+    let tool = body["tool"].as_str().unwrap_or("claude");
+    let Some(tool) = Tool::parse(tool) else {
+        return fail(StatusCode::BAD_REQUEST, "Unknown program.");
+    };
+    let prompt = body["prompt"].as_str().unwrap_or("");
+    if tool != Tool::Shell && (js::trim(prompt).is_empty() || prompt.contains('\0')) {
+        return fail(StatusCode::BAD_REQUEST, "Write a prompt first.");
+    }
+    if prompt.encode_utf16().count() > MAX_PROMPT {
+        let message = format!("The prompt is over {MAX_PROMPT} characters.");
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, &message);
+    }
+    // The folder comes from the logs, by session id. A path in the request is never used.
+    let mut sessions = app.scan().await.sessions;
+    sessions.extend(app.opencode(|o| o.sessions(js::now())).await);
+    let Some(known) = sessions.into_iter().find(|s| body["session"] == *s.id) else {
+        return fail(StatusCode::NOT_FOUND, "Unknown session.");
+    };
+    let Some(cwd) = known.cwd else {
+        let message = "The folder of that session no longer exists.";
+        return fail(StatusCode::CONFLICT, message);
+    };
+    let not_started = |e: crate::Error| {
+        let message = format!("Could not start {}: {e}", tool.name());
+        (StatusCode::INTERNAL_SERVER_ERROR, message)
+    };
+    let start = Start::fresh(tool, prompt, cwd).map_err(not_started)?;
+    app.terminals.start(start).await.map_err(not_started)
+}
+
+async fn named(app: &App, body: &Value) -> Option<Named> {
+    let text = |name: &str| (!body[name].is_null()).then(|| js::string(&body[name], ""));
+    app.named(text).await
+}
+
+async fn open_folder(app: &App, body: &Value) -> Reply {
+    let Some(known) = named(app, body).await else {
+        return (StatusCode::NOT_FOUND, "Unknown file.".into());
+    };
+    let Some(dir) = files::folder_of(known.path()) else {
+        let message = "That folder no longer exists, or is not on this computer.";
+        return (StatusCode::CONFLICT, message.into());
+    };
+    match files::open_folder(&dir) {
+        Ok(()) => (StatusCode::OK, dir),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not open the folder: {e}"),
+        ),
+    }
+}
+
+/// The page can then run its scripts, so only a file that passes the preview checks, and only HTML.
+async fn open_file(app: &App, body: &Value) -> Reply {
+    let Some(known) = named(app, body).await else {
+        return (StatusCode::NOT_FOUND, "Unknown file.".into());
+    };
+    let Some(shown) = known.shown().filter(|s| s.preview == "html") else {
+        let message = "That file no longer exists, or is not a web page that may be opened.";
+        return (StatusCode::CONFLICT, message.into());
+    };
+    match files::open_in_browser(&shown.real) {
+        Ok(()) => (StatusCode::OK, shown.real.to_string_lossy().into_owned()),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not open the browser: {e}"),
+        ),
+    }
+}

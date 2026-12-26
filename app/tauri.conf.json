@@ -1,0 +1,10 @@
+{
+  "productName": "Agent Dashboard",
+  "identifier": "local.agent-dashboard.desktop",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "windows": [],
+    "security": { "csp": "default-src 'none'; style-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost", "capabilities": [] }
+  },
+  "bundle": { "icon": ["icons/icon.ico", "icons/icon.png"] }
+}

@@ -1,0 +1,295 @@
+# Agent Dashboard
+
+One place for all your Claude Code and opencode sessions on a Windows PC. See what each session does, which one waits for you, and what it wrote. Start, reply to, stop and close sessions. A small cat on the desktop shows when one needs you or has finished.
+
+It has three parts:
+
+| Part | Program | What it does |
+| --- | --- | --- |
+| Desktop app | `app\target\release\agent-dashboard-app.exe` | The window, the tray icon, the cat and the notifications |
+| Server | `target\release\agent-dashboard-rs.exe` | Reads the session logs and runs the terminals. The app starts it for you |
+| `dash` | `target\release\dash.exe` | Starts Claude or opencode in your own terminal, but connected to the dashboard |
+
+It runs on Windows only. The server listens on `127.0.0.1`, so only this PC can open it, not a phone or another computer. There is no ready-made download yet: you build it once, as below.
+
+## Set up, step by step
+
+Type all commands in PowerShell, not in cmd. They install the app in `my-dashboard` in your user folder. If you choose another folder, change the paths.
+
+### 1. Install what it needs
+
+| Needed | Version | Install |
+| --- | --- | --- |
+| Windows, 64-bit (x64) | Tested on Windows 10 22H2 | |
+| Git | Any recent one | `winget install --id Git.Git` |
+| Rust | 1.88 or newer, MSVC. Tested with 1.101 | `winget install --id Rustlang.Rustup` |
+| Microsoft C++ Build Tools | Tested with 2022 | The command below |
+| WebView2 | Any. Part of Windows 10 (1803 and later) and 11 | [Download](https://developer.microsoft.com/microsoft-edge/webview2/), only if it is missing |
+| Claude Code, opencode or both | Tested with Claude Code 2.1.358 and opencode 1.19.5 | Step 2 |
+
+The C++ Build Tools, with the "Desktop development with C++" workload. This is a large download and asks for administrator rights:
+
+```powershell
+winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+Close PowerShell, open it again, and check:
+
+```powershell
+git --version
+rustup default stable-msvc
+cargo --version
+```
+
+### 2. Install Claude Code or opencode
+
+One of them is enough.
+
+```powershell
+irm https://claude.ai/install.ps1 | iex              # Claude Code
+bun install -g --trust opencode-ai@1.19.5            # opencode, needs Bun: https://bun.sh
+```
+
+Open a new PowerShell and check where they are:
+
+```powershell
+where.exe claude
+where.exe opencode
+```
+
+At least one line for each program that you use must end in `.exe`. The dashboard cannot start the `.cmd` files that npm makes.
+
+Start the program once by itself and log in: run `claude` and follow the browser, or run `opencode auth login`. opencode 2 (`@opencode/cli`) has not been tested with the dashboard.
+
+### 3. Get the code
+
+```powershell
+cd $HOME
+git clone https://github.com/nandazman/my-dashboard.git
+cd my-dashboard
+```
+
+### 4. Build
+
+```powershell
+cargo build --release
+cargo build --release --manifest-path app\Cargo.toml
+```
+
+The first command builds the server and `dash`, the second one the desktop app. Both must end with `Finished`. The first build downloads the libraries and takes some minutes. The build output needs about 1.6 GB of disk space.
+
+Do not move the folder after this. If you do, run the second command again, because the app remembers where the server is.
+
+### 5. Start the app
+
+```powershell
+.\app\target\release\agent-dashboard-app.exe
+```
+
+- The window opens and logs in by itself. The server starts in the background.
+- A tray icon appears near the clock. It can be behind the `^` arrow.
+- The cat appears at the bottom right of the main screen.
+
+Closing the window keeps the app in the tray: click the icon to open it again. To start it with Windows, right-click the icon and turn on "Start at login". You can also right-click the `.exe` in Explorer and make a shortcut.
+
+### 6. Start your first session
+
+Start it with `dash`, in the folder of a project of yours:
+
+```powershell
+cd C:\path\to\your\project
+& "$HOME\my-dashboard\target\release\dash.exe" claude
+```
+
+For opencode, end the line with `opencode`. The program works in your terminal as usual, and after your first prompt the session is also in the dashboard.
+
+After that you can start sessions in the dashboard:
+
+1. Click "New session", or press `N`.
+2. Choose Claude, opencode or Shell.
+3. Choose a folder. The list has the folders of the sessions that the dashboard knows, so it is empty until a first session has run. To add a folder, start a session in it as above.
+4. Type what it should do and click "Start".
+
+To always connect your sessions, let `claude` and `opencode` start through `dash`. Open your PowerShell profile:
+
+```powershell
+if (-not (Test-Path $PROFILE)) { New-Item -ItemType File -Force $PROFILE }
+notepad $PROFILE
+```
+
+Add these lines, save, and open a new PowerShell:
+
+```powershell
+function claude { & "$HOME\my-dashboard\target\release\dash.exe" claude @args }
+function opencode { & "$HOME\my-dashboard\target\release\dash.exe" opencode @args }
+```
+
+If PowerShell then says that running scripts is disabled, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
+
+## Everyday use
+
+**The page.** "Active now" on the left has the sessions that run or need you. Click one to open it. In a session that was started in the dashboard or with `dash` you type in the terminal, and you can stop it or close it. Other sessions are view only. "Skills" lists the skills of your agents. The "?" button shows the keys.
+
+**The cat.**
+
+| What you see or do | What it means |
+| --- | --- |
+| Sleeps | Nothing runs |
+| Types | A session works |
+| Raises a paw | A session needs your answer or permission |
+| Is glad | A session has finished |
+| The number | How many sessions are active |
+| Click | The list of active sessions, see below |
+| Drag | Moves it |
+| Right-click | Stay on top, mute, walk around, size, hide |
+
+In the list, a click on a session opens it in the app. The arrow of a row unfolds it:
+
+- **Sub-agents** that work or wait.
+- **"Stop"** interrupts the main chat while it works. **"Close session"** ends the program. Both need a second click.
+- **Questions.** Choose one or more options, then click "Send answer".
+- **Permissions.** Read what the tool wants to do, then click "Deny", or "Allow once" and "Confirm allow". There is no "always". A request that is too long for the list can only be allowed in the app.
+
+This works for sessions that were started in the dashboard or with `dash`. Some prompts still need the terminal: those of Claude's sub-agents, plans, and answers that you type yourself. "Open in the app" brings you there.
+
+With "Walk around" on, the cat takes a short walk now and then, on the screen that it is on. It is off at first. While a program fills that screen, the cat hides and the notifications wait. A full-screen program on another screen changes nothing.
+
+To get a hidden cat back, right-click the tray icon and choose "Show sprite". More, also about your own character: [app/README.md](app/README.md).
+
+**In a browser.** The app logs in by itself, a browser needs a link. Get one while the server runs, and open it in that browser:
+
+```powershell
+& "$HOME\my-dashboard\target\release\agent-dashboard-rs.exe" --link
+```
+
+A link works once, for 10 minutes. After that the browser stays logged in. Do not share the link: whoever has it can use your sessions on this PC.
+
+## Stop
+
+Right-click the tray icon and choose "Quit". The server and its sessions keep running, and the next start of the app finds them again.
+
+To stop the server too, quit the app first, because it starts the server again. **This ends every session that runs in the dashboard or in `dash`.** Their history stays.
+
+```powershell
+Stop-Process -Name agent-dashboard-rs
+```
+
+## Update
+
+Finish your sessions first: the update stops the server, because Windows cannot replace a program that runs.
+
+```powershell
+cd "$HOME\my-dashboard"
+Stop-Process -Name agent-dashboard-app, agent-dashboard-rs -ErrorAction SilentlyContinue
+git pull
+cargo build --release
+cargo build --release --manifest-path app\Cargo.toml
+.\app\target\release\agent-dashboard-app.exe
+```
+
+Run this in a normal PowerShell, not in a session of the dashboard, which would end too.
+
+## Uninstall
+
+1. Right-click the tray icon. Turn off "Start at login" if it is on, then choose "Quit".
+2. Remove the `claude` and `opencode` lines from your PowerShell profile, if you added them.
+3. Stop the server, and delete the program and its data:
+
+```powershell
+cd $HOME
+Stop-Process -Name agent-dashboard-rs -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force "$HOME\my-dashboard"
+Remove-Item -Recurse -Force "$env:LOCALAPPDATA\agent-dashboard", "$env:LOCALAPPDATA\local.agent-dashboard.desktop" -ErrorAction SilentlyContinue
+Remove-Item -Recurse "HKCU:\Software\Classes\AppUserModelId\local.agent-dashboard.desktop" -ErrorAction SilentlyContinue
+```
+
+Claude Code, opencode and their session history stay.
+
+## If something does not work
+
+| Problem | What to do |
+| --- | --- |
+| `link.exe` not found, or `linker` errors in the build | The C++ Build Tools are missing. Do step 1 again, then open a new PowerShell |
+| The build says that a package needs a newer `rustc` | Run `rustup update stable` |
+| The build says "Access is denied" or cannot remove an `.exe` | The app or the server still runs. Stop both, see [Stop](#stop) |
+| "The dashboard server does not answer" in the window | The line under it says why. If it could not start the program, do step 4 again |
+| "refused the login. Is it another program?" | Something else uses port 4890. Use another port, see below |
+| A browser says "This browser is not logged in" | Make a new link with `--link`. A link from before the server started does not work |
+| "claude was not found on the PATH", or the same for opencode | See step 2: it must be an `.exe`. Then stop the server and start the app again, so that they see the new PATH |
+| The folder list of "New session" is empty | Start a first session with `dash`, see step 6 |
+| No terminal starts, and the message names `conpty.dll` or `OpenConsole.exe` | Both must be beside `agent-dashboard-rs.exe`, unchanged. Run `cargo clean`, then step 4 again |
+| `dash` says "no dashboard answers on port 4890" | The server does not run. The program then runs without the dashboard. Start the app first |
+| A session cannot be stopped or replied to | It was started outside the dashboard. Start it with `dash` next time |
+| No notifications | Right-click the cat: "Mute notifications" must be off. A program that fills the screen that the cat is on holds them back |
+| `login-secret` "is damaged" | Delete `%LOCALAPPDATA%\agent-dashboard\login-secret` and start again. Browsers then need a new link |
+
+**Another port.** The app reads `AGENT_DASHBOARD_PORT`, the server and `dash` read `PORT`. Set the first one for good, then quit the app, stop the server and start the app from a new PowerShell:
+
+```powershell
+setx AGENT_DASHBOARD_PORT 4891
+```
+
+Before you use `dash` or `--link` in a terminal, run `$env:PORT = 4891` in it.
+
+## What it reads and keeps
+
+- It reads the logs of Claude Code in `%USERPROFILE%\.claude` and the database of opencode in `%USERPROFILE%\.local\share\opencode`. These hold your prompts, answers and file paths.
+- It keeps the login secret in `%LOCALAPPDATA%\agent-dashboard`, which only your Windows user can read. The app keeps its settings and browser data in `%LOCALAPPDATA%\local.agent-dashboard.desktop`.
+- A browser needs a login link, also on this PC.
+
+## License
+
+MIT, see [LICENSE](LICENSE). xterm.js in `static/vendor` and Microsoft's ConPTY in `vendor/conpty` have their own MIT licenses beside them.
+
+# Reference
+
+## Commands for developers
+
+    cargo build --release                       # target/release: agent-dashboard-rs.exe and dash.exe
+    target/release/agent-dashboard-rs           # the server alone: http://127.0.0.1:4890, another port with PORT
+    target/release/agent-dashboard-rs --link    # a new login link
+    cargo test
+
+The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConsole.exe` (from [vendor/conpty](vendor/conpty/README.md)) beside it: the build puts them there. Without exactly those files no terminal starts. `restart.ps1` ends the app, the server and all sessions, and starts the app in `app/target/release` again. The desktop app has its own commands in [app/README.md](app/README.md). The idea of a UI without a browser is on hold: [docs/native-ui.md](docs/native-ui.md).
+
+## Sessions in the app
+
+- "New session" starts Claude, opencode or a shell (`pwsh`, else Windows PowerShell). The page names one of these three and a recorded session, whose folder is used. It cannot send a command line.
+- At most 16 run at once. One that ended stays for 10 minutes. Stopping the server ends all of them.
+- A terminal has one size: that of the client that typed or changed its own size last. While `dash` shows it, it keeps the size of that terminal, and pages shrink their text to fit.
+- You type in the terminal itself. In a narrow window there is a reply box: Enter sends, Shift+Enter starts a new line. F6 leaves the terminal.
+- Stop, with one confirm click, is on the card of each running sub-agent and in the row of a session whose main chat works. opencode has an address for that. For Claude the server presses the keys in the terminal, and only when the screen shows its prompt and names the sub-agent. Otherwise it sends nothing and says why. A new version of Claude Code can look different: then Stop refuses, see `src/stop.rs`.
+- A click on a sub-agent, also one of opencode, opens a side panel with its brief, report, tokens and references: the files, screenshots and local addresses that it wrote or named. They are the rows of the References view, for this sub-agent only. An image opens in a dialog that fits the window.
+- A preview opens for a file that the session wrote with a tool. A file that is only named in a text opens if it is in the folder of the session or the temporary folder. An image also opens if it is in a folder in which the session wrote, or in the git repository of such a file. A drive, or a folder that holds your user profile, does not open as a whole. Files with keys or passwords have no preview.
+- The panel also has the history of the sub-agent: every tool call and message, newest first, 10 at a time, live while it runs. A click on a step shows its input and output, up to 4,000 characters each. The history of the main chat is in References, closed until you open it. Keys, passwords and login links that look like one are hidden; a secret of another form is not recognised.
+- Context, on the cards, in the panel and in References, is what the last request held, against the most that the model takes. The tokens are the total of all requests. After a compaction the new size is known with the next answer. opencode only gives the size when a request is over.
+- The maximum of a Claude model comes from a table in `src/meter.rs`, made from Anthropic's documentation: a new model needs a new line there, and shows "maximum unknown" until then. So do Opus 4.6 and Sonnet 4.6 up to 200k, as their log does not tell 200k from 1M. Claude Code can compact earlier than the maximum, by default near 400k for a model with 1M, and holds 200k with `CLAUDE_CODE_DISABLE_1M_CONTEXT`; the log says neither. For opencode it comes from its model list and your own config, not from the config of a project.
+- For opencode the references hold what its write, edit and patch tools wrote, screenshots of commands that ended well, and what the answers name. Files that a shell command changed in another way are not known.
+- Close session, with one confirm click, ends Claude or opencode and everything it started. The history stays: "Copy resume command" goes on with it. There is no such button for a shell, or for a session started outside the app or `dash`.
+- opencode gets `--port` and a password of its own, so that the server can read its events.
+- Under each title: the start of the session ID (click it to copy the whole ID), the program, the folder and where the session was opened: in this app, in your terminal (with `dash`) or outside the dashboard. A shell has no ID, and an opencode session gets one with its first prompt. "origin unknown" means that the server cannot be sure: it only knows the sessions it started since its own start and, of others, the Claude ones that run now. opencode does not tell that.
+- Opening a session, in the list or under "Active now", brings it to the top of the list. It glides there after a click, and jumps after a key or if Windows is set to show no animations.
+
+## opencode with a short list of providers
+
+opencode loads all providers and models of models.dev, more than 300, which takes about 260 to 340 MB in every session. The server starts it, also for `dash`, with a list of only the providers that you can use: those with a login (`opencode auth login`), with a key in a variable, or named in your opencode config, plus opencode's own. It sets `OPENCODE_MODELS_PATH` for that. Your config, logins and cache are only read. The lists are in `%LOCALAPPDATA%\agent-dashboard\opencode-models-*.json` and hold no keys.
+
+- A new provider: run `opencode auth login` (this command always gets the full list), then start a new session. `/connect` in a session only offers the short list.
+- New models: opencode refreshes its own full list, and each new session gets a short list made from that.
+- If the full list, your config or your logins are missing or cannot be read, or name no known provider, nothing is set.
+- To turn it off, set the variable yourself, to the full list that opencode keeps, and restart the dashboard and your terminal: `setx OPENCODE_MODELS_PATH "$HOME\.cache\opencode\models.json"` in PowerShell. The server never replaces a value of yours.
+
+The variable is in the source of opencode 1.19.5 but not in its documentation. If an update drops it, opencode loads the full list again.
+
+## dash: the same from your own terminal
+
+    dash claude [arguments]
+    dash opencode [arguments]
+
+The program runs in your terminal as usual, but the server owns it: the dashboard can type too, and closing the tab leaves it running. It gets your folder, environment and arguments. If the server does not run, or input or output is not a terminal (as in `claude -p "..." | more`), dash runs the program directly.
+
+"Close session" in the dashboard also ends the shell that you typed `dash` in, with code 0, so its tab closes with everything that runs in it. Nothing else does that: not the end of the program, nor of the server. It works for PowerShell, cmd and bash that wait for commands. If a script or a `.cmd` file started dash, the tab stays open and dash says so.
+
+To use it under the usual names, add the two functions of [step 6](#6-start-your-first-session) to your PowerShell profile. `claude.exe` still starts the original. With another port, set `PORT` for dash too. dash proves that it can read the login secret, and checks that the server can as well, before it sends anything.
+
+Only sessions started in the app or with `dash` can be replied to or stopped.

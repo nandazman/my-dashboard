@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Log in · Agent Dashboard</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { max-width: 34rem; margin: 15vh auto 0; padding: 0 1.25rem; font: 400 1rem/1.6 system-ui, sans-serif; background: light-dark(#f6f7f8, #101214); color: light-dark(#15181b, #e8eaed); }
+  h1 { font-size: 1.4rem; }
+  code { padding: 0.15rem 0.4rem; border-radius: 4px; background: light-dark(#e2e5e9, #2a2f35); font-family: "Cascadia Code", Consolas, monospace; }
+  a { color: light-dark(#0b7a62, #3ecfaa); }
+</style>
+</head>
+<body>
+<main>
+  <h1>This browser is not logged in</h1>
+  <p>In a terminal, in the dashboard's folder, run:</p>
+  <p><code>{{LINK_COMMAND}}</code></p>
+  <p>Open the link it prints. A link works once, for 10 minutes. After that this browser stays logged in, also when the server restarts.</p>
+  <p>Already logged in? <a href="/" data-test-id="login-open-dashboard">Open the dashboard</a></p>
+</main>
+</body>
+</html>

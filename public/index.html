@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="open-token" content="{{OPEN_TOKEN}}">
+<title>Sessions · Agent Dashboard</title>
+<style>
+  /* Colours, sidebar, side panel and canvas are in nav.js; the inside of an open session is in draw.js. */
+  .rows:not([hidden]) ~ .rows { margin-top: 1.25rem; }
+  .row { position: relative; margin-left: calc(var(--depth, 0) * 2rem); border: 1px solid transparent; border-radius: 9px; scroll-margin: 1rem; }
+  /* So that the last rows can come to the top too. */
+  #body::after { content: ""; display: block; height: var(--room, 0); }
+  .open { display: grid; grid-template-columns: 1rem minmax(0, 1fr) auto; column-gap: 0.8rem; align-items: center; width: 100%; padding: 0.55rem 1rem; border-radius: 8px; }
+  .open .t { font-weight: 600; padding-right: 2.5rem; }
+  .open .sub { grid-column: 2; padding-right: 2.5rem; color: var(--muted); font-size: 0.93rem; }
+  /* The id lies over the free start of the second line: a button cannot be inside another. */
+  .row { --pad: 1rem; }
+  .row > .sid { position: absolute; top: 2.07rem; left: calc(var(--pad) + 1.8rem); }
+  .row > .sid::after { content: ""; position: absolute; inset: -0.35rem -0.3rem; }
+  .open .sub { text-indent: var(--indent, 0); }
+  .row.named { --indent: 5.7rem; }
+  .open .slot { color: var(--muted); }
+  .open .chev { grid-area: 1 / 3 / 3 / 4; color: var(--muted); transition: transform 160ms var(--ease-out); }
+  .open[aria-expanded="true"] .chev { transform: rotate(180deg); }
+  .hide { position: absolute; top: 0.85rem; right: 2.75rem; width: 1.9rem; height: 1.9rem; display: grid; place-items: center; border-radius: 6px; color: var(--muted); opacity: 0; }
+  .hide:focus-visible, .on > .hide { opacity: 1; }
+  .row.on { border-color: var(--line); background: var(--surface); }
+  .row.on + .row, .row + .row.on { margin-top: 0.4rem; }
+  .row.off > :is(.open, .sid) { opacity: 0.6; }
+  /* The one saturated block on the page */
+  .row.waiting > .open { background: var(--wait); color: var(--on-wait); }
+  .row.waiting > .open :is(.slot, .sub, .chev), .row.waiting > .hide { color: inherit; }
+  .row.waiting > .hide { color: var(--on-wait); }
+  .row.waiting > .sid { background: #0000001a; color: inherit; }
+  .row.waiting.on { border-color: var(--wait-edge); }
+  .row.waiting.on > .open { border-radius: 8px 8px 0 0; }
+  .foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin: 0.75rem 0 0 0.3rem; }
+
+  .dialog { width: min(38rem, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; padding: 1.4rem; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); color: var(--text); box-shadow: 0 24px 64px #0004; overscroll-behavior: contain; transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out); }
+  .dialog[open] { @starting-style { opacity: 0; transform: scale(0.98); } }
+  .dialog::backdrop { background: #0006; }
+  .dialog h2 { font-size: 1.14rem; line-height: 1.4; font-weight: 600; }
+  .dialog label { display: block; margin: 1rem 0 0.3rem; color: var(--muted); }
+  .dialog select, .dialog textarea { display: block; width: 100%; padding: 0.5rem 0.65rem; border: 1px solid var(--done); border-radius: 6px; background-color: var(--surface); color: var(--text); font: inherit; }
+  .dialog textarea { min-height: 9rem; resize: vertical; }
+  .dialog .error { margin-top: 0.8rem; font-weight: 600; color: var(--warn); }
+  .dialog fieldset { margin: 1rem 0 0; padding: 0; border: 0; }
+  .dialog legend { padding: 0; margin-bottom: 0.3rem; color: var(--muted); }
+  .choice { display: flex; padding: 2px; border-radius: 7px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
+  .dialog .choice label { position: relative; flex: 1; display: grid; place-items: center; min-height: 2.15rem; margin: 0; border-radius: 5px; cursor: pointer; }
+  .choice input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+  .choice label:has(:checked) { background: var(--tint); color: var(--accent); font-weight: 600; }
+  .choice label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  /* Beside a terminal the rows only choose the session. */
+  .split .row.chosen { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .split .row { --pad: 0.8rem; }
+  .split .open { padding-inline: 0.8rem; }
+  .split .open .sub { white-space: normal; }
+  .split .chosen .chev { visibility: hidden; }
+  .split .inside { padding: 0.35rem 0.8rem 1rem; }
+  .split .question { margin-inline: -0.8rem; padding-inline: 0.8rem; }
+  .split :is(.tools, .toggle) { flex-wrap: wrap; }
+  .split .tool-acts { margin-left: 0; }
+  .acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.4rem; margin-top: 1.1rem; }
+
+  @media (hover: hover) and (pointer: fine) {
+    .row:not(.waiting, .on) > .open:hover { background: var(--tint); }
+    .row:hover > .hide { opacity: 1; }
+    .hide:hover { background: light-dark(#0000000f, #ffffff14); }
+  }
+  @media (pointer: coarse) { .dialog .choice label { min-height: 44px; } .hide { opacity: 1; width: 44px; height: 44px; top: 0.4rem; } }
+  @media (max-width: 760px) { .row { margin-left: calc(var(--depth, 0) * 1rem); } .open .sub { white-space: normal; } }
+  @media (prefers-reduced-motion: reduce) { .open .chev, .dialog { transition: opacity 160ms ease; } .dialog[open] { @starting-style { transform: none; } } }
+</style>
+</head>
+<body>
+<script nonce="{{NONCE}}" src="/nav.js"></script>
+<main id="body" class="page scroll" tabindex="-1">
+  <h1 class="sr">Sessions</h1>
+  <h2 class="sr">Waiting for you</h2><ul class="rows" id="waiting" data-test-id="runs-waiting"></ul>
+  <h2 class="sr">Active</h2><ul class="rows" id="active"></ul>
+  <h2 class="sr">Idle</h2><ul class="rows" id="idle"></ul>
+  <p class="empty" id="none" hidden></p>
+  <div class="foot">
+    <button type="button" id="show-hidden" class="btn quiet" aria-pressed="false" data-test-id="runs-show-hidden" hidden></button>
+    <p id="status" class="empty" role="status">Loading…</p>
+  </div>
+</main>
+<dialog id="new-dialog" class="dialog" aria-labelledby="new-title" data-test-id="runs-new-session-dialog">
+  <form id="new-form">
+    <h2 id="new-title">New session</h2>
+    <fieldset id="new-tool"><legend>Program</legend><div class="choice">
+      <label><input type="radio" name="tool" value="claude" checked data-test-id="runs-new-session-claude">Claude</label>
+      <label><input type="radio" name="tool" value="opencode" data-test-id="runs-new-session-opencode">opencode</label>
+      <label><input type="radio" name="tool" value="shell" data-test-id="runs-new-session-shell">Shell</label>
+    </div></fieldset>
+    <label for="new-folder">Folder</label>
+    <select id="new-folder" required data-test-id="runs-new-session-folder"></select>
+    <div id="new-ask"><label for="new-prompt">What should it do?</label>
+    <textarea id="new-prompt" required maxlength="12000" autocomplete="off" data-test-id="runs-new-session-prompt"></textarea></div>
+    <p id="new-error" class="error" role="alert"></p>
+    <div class="acts">
+      <button type="button" class="btn quiet" id="new-cancel" data-test-id="runs-new-session-cancel">Cancel</button>
+      <button type="submit" class="btn main" id="new-open" data-test-id="runs-new-session-start">Start</button>
+    </div>
+  </form>
+</dialog>
+<script nonce="{{NONCE}}" src="/md.js"></script>
+<script nonce="{{NONCE}}" src="/history.js"></script>
+<script nonce="{{NONCE}}" src="/refs.js"></script>
+<script nonce="{{NONCE}}" src="/draw.js"></script>
+<script nonce="{{NONCE}}" src="/term.js"></script>
+<script nonce="{{NONCE}}">
+const { $, $$, el, put, set, count, icon, mark, toast, HIDDEN } = Dash;
+const { MODES, panel, order, makeInside, updateInside, showAgent, makeId, toolName, openedOf } = RunsDraw;
+const POLL_MS = 4000;
+const DAY_MS = 86400000;
+const GROUPS = ['waiting', 'active', 'idle'];
+const TOKEN = $('meta[name="open-token"]').content;
+
+let sessions = [], timer = 0, loading = false, loaded = false, showHidden = false;
+const openIds = new Set(); // the sessions open in the list, in the order they were opened
+let openId = null, agentId = null; // the open session in use (address, keys, terminal), and the sub-agent in the side panel
+let used = null; // the open row last clicked or focused
+let openTerminal = null, wanted = null; // terminals by id: of the open session, and one that was just started
+const modes = new Map(); // view by session; when absent, the terminal if it runs here, else Steps
+const hidden = Dash.hidden();
+const rows = new Map();
+const infos = new Map(); // /api/session answers
+
+const time = (t) => new Date(t || NaN).getTime() || 0;
+const ago = (ms) => {
+  const m = Math.floor(ms / 60000);
+  return m < 1 ? 'less than 1 min ago' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.floor(m / 60)} h ago` : `${Math.floor(m / 1440)} d ago`;
+};
+const groupOf = (s) => (GROUPS.includes(s.status) ? s.status : 'idle');
+const titleOf = (s) => s.title || 'No title';
+const projectOf = (s) => s.cwd?.split(/[\\/]/).filter(Boolean).pop() || s.project || 'no project';
+const runsHere = (s) => !!s.terminal && s.terminal.exited === null;
+const viewOf = (s) => {
+  const mode = modes.get(s.id) ?? 'terminal';
+  return s.terminal?.only ? 'terminal' : mode === 'terminal' && !s.terminal ? 'steps' : mode;
+};
+const recent = () => sessions.filter((s) => runsHere(s) || s.status === 'waiting' || Date.now() - time(s.lastActivity) <= DAY_MS).sort((a, b) => time(b.lastActivity) - time(a.lastActivity));
+const listed = () => recent().filter((s) => showHidden || !hidden.has(s.id));
+const current = () => listed().find((s) => s.id === openId);
+const isTerminal = (id) => { const s = sessions.find((x) => x.id === id); return !!s && viewOf(s) === 'terminal'; };
+// Never a terminal, so closing something cannot bring up another session's terminal.
+const lastOpen = () => [...openIds].reverse().find((id) => !isTerminal(id)) ?? null;
+// The open session the side panel's sub-agent belongs to.
+function owner() {
+  const has = (s) => s && openIds.has(s.id) && s.agents.some((a) => a.id === agentId);
+  const s = current();
+  return has(s) ? s : listed().find(has);
+}
+// The address names one session, so the whole set travels in the history entry.
+const entry = () => ({ open: [...openIds] });
+
+/* ---------- The address: #sessions/<session>/<view>/<sub-agent> ---------- */
+const address = () => `#sessions${openId ? `/${openId}/${current() ? viewOf(current()) : modes.get(openId) || 'steps'}${agentId ? `/${agentId}` : ''}` : ''}`;
+function readAddress() {
+  let parts = [];
+  try { parts = decodeURIComponent(location.hash.slice(1)).split('/'); } catch {}
+  const [, id, mode, agent] = parts;
+  openId = id || null;
+  agentId = agent || null;
+  // A typed address has no history entry: its session opens next to the ones already open.
+  if (history.state?.open) { openIds.clear(); for (const x of history.state.open) openIds.add(x); }
+  if (openId) openIds.add(openId);
+  if (id && (MODES.includes(mode) || mode === 'terminal')) modes.set(id, mode);
+}
+// Every change the user makes goes through here; a poll only calls render().
+function change(act) {
+  act();
+  render();
+  if (location.hash !== address()) history.pushState(entry(), '', address());
+  else history.replaceState(entry(), '', address());
+}
+
+/* ---------- The list ---------- */
+function makeRow(s) {
+  const li = el('li', 'row'), open = el('button', 'open'), hide = el('button', 'hide');
+  const key = s.id.replace(/[^a-zA-Z0-9]+/g, '-');
+  open.type = hide.type = 'button';
+  open.append(el('span', 'slot'), el('span', 't cut'), el('span', 'sub num cut'), icon('chev', 'chev'));
+  open.dataset.testId = `runs-open-${key}`;
+  open.dataset.session = s.id;
+  open.onclick = () => openSession(s.id);
+  hide.append(icon('hide'));
+  hide.dataset.testId = `runs-hide-${key}`;
+  hide.onclick = () => toggleHidden(s.id);
+  li.append(open, makeId(`runs-copy-session-id-${key}`), hide);
+  return li;
+}
+
+function updateRow(li, s, now, depth) {
+  const [open, sid, hide] = li.children, [slot, title, sub] = open.children;
+  const group = groupOf(s), off = hidden.has(s.id), on = openIds.has(s.id), running = s.agents.filter((a) => a.status === 'running').length;
+  const parent = s.parent && sessions.find((p) => p.id === s.parent);
+  const parentTitle = s.parent && (parent ? titleOf(parent) : `session ${s.parent.slice(0, 8)}`);
+  sid.update(s);
+  li.className = `row ${group}${sid.hidden ? '' : ' named'}${on ? ' on' : ''}${s.id === openId && viewOf(s) === 'terminal' ? ' chosen' : ''}${off ? ' off' : ''}`;
+  li.style.setProperty('--depth', Math.min(depth, 3));
+  mark(slot, group === 'active' ? 'running' : group);
+  put(title, titleOf(s));
+  title.title = titleOf(s);
+  const other = s.source; // opencode or a shell
+  sub.title = s.opened ? '' : 'The dashboard only knows where a session was opened if it runs it, or if Claude runs it now.';
+  put(sub, [
+    toolName(s),
+    projectOf(s),
+    openedOf(s),
+    s.terminal && !runsHere(s) && 'ended',
+    group === 'waiting' ? 'Waiting for you' : other && !s.agents.length ? group === 'active' && 'Running' : running ? `${running} of ${count(s.agents.length, 'agent')} running` : `${group === 'active' ? 'Running · ' : ''}${s.agents.length ? count(s.agents.length, 'agent') : 'no agents'}`,
+    s.mainWorking && 'main working',
+    ago(Math.max(0, now - time(s.lastActivity))),
+    s.parent && `Continued from ${parentTitle}`,
+    off && 'Hidden',
+  ].filter(Boolean).join(' · '));
+  set(open, { 'aria-expanded': on });
+  const act = off ? 'Unhide' : 'Hide';
+  hide.title = `${act} (H)`;
+  set(hide, { 'aria-label': `${act} ${titleOf(s)}` });
+
+  if (!on || viewOf(s) === 'terminal') return li.inside?.remove();
+  li.inside ??= makeInside(s);
+  // In the page before it is drawn: the canvas measures itself.
+  if (!li.inside.isConnected) li.append(li.inside);
+  readInfo(s);
+  updateInside(li.inside, s, {
+    now, mode: viewOf(s), picked: agentId, project: projectOf(s), info: infos.get(s.id)?.data,
+    parent: s.parent ? { id: s.parent, title: parentTitle, listed: !!parent && listed().includes(parent) } : null,
+  });
+}
+
+// The request, last answer and open question of the open session, read again when it changes.
+async function readInfo(s) {
+  const stamp = `${s.lastActivity} ${s.status}`, old = infos.get(s.id);
+  if (old?.stamp === stamp) return;
+  const entry = { stamp, data: old?.data };
+  infos.set(s.id, entry);
+  try {
+    const res = await fetch(`/api/session?id=${encodeURIComponent(s.id)}`);
+    if (!res.ok) throw new Error(res.status);
+    entry.data = await res.json();
+    if (infos.get(s.id) === entry && openIds.has(s.id)) render();
+  } catch { entry.stamp = ''; /* the next poll tries again */ }
+}
+
+// Rows in display order: each listed session followed by the sessions handed off from it. A family
+// goes to the most urgent group among its members, so a child can sit under a parent in any state.
+function families(shown) {
+  const byId = new Map(shown.map((s) => [s.id, s]));
+  const kids = new Map();
+  for (const s of shown) if (byId.has(s.parent)) kids.set(s.parent, [...(kids.get(s.parent) ?? []), s]);
+  const done = new Set();
+  const walk = (s, depth) => {
+    if (done.has(s.id)) return [];
+    done.add(s.id);
+    return [{ s, depth }, ...(kids.get(s.id) ?? []).flatMap((k) => walk(k, depth + 1))];
+  };
+  const all = shown.filter((s) => !byId.has(s.parent)).map((s) => walk(s, 0));
+  // Sessions that name each other have no root; list them rather than lose them.
+  for (const s of shown) if (!done.has(s.id)) all.push(walk(s, 0));
+  const rank = (family) => Math.min(...family.map(({ s }) => GROUPS.indexOf(groupOf(s))));
+  const latest = (family) => Math.max(...family.map(({ s }) => time(s.lastActivity)));
+  return all.sort((a, b) => latest(b) - latest(a)).map((rows) => ({ group: GROUPS[rank(rows)], rows }));
+}
+
+function render() {
+  if (!loaded) return;
+  // The id changes when the logs get the session, or when Claude Code starts another one in the terminal.
+  if (openTerminal && openId && !sessions.some((s) => s.id === openId)) {
+    const same = sessions.find((s) => s.terminal?.id === openTerminal);
+    if (same) { openIds.delete(openId); openIds.add(openId = same.id); modes.set(openId, 'terminal'); history.replaceState(entry(), '', address()); }
+  }
+  const now = Date.now(), all = recent(), shown = listed(), grouped = families(shown);
+  // A session or sub-agent that is gone cannot stay open.
+  for (const id of openIds) if (!shown.some((s) => s.id === id)) openIds.delete(id);
+  if (!openIds.has(openId)) openId = lastOpen();
+  // A terminal row is the choice for the one terminal pane, so only the chosen one counts as open.
+  for (const id of openIds) if (id !== openId && isTerminal(id)) openIds.delete(id);
+  if (agentId && !owner()) agentId = null;
+
+  const here = current(), inTerminal = here && viewOf(here) === 'terminal';
+  openTerminal = here?.terminal?.id ?? null;
+  // First, so that a canvas in a row measures the right width.
+  if (inTerminal) TermView.show(here, { title: titleOf(here), where: projectOf(here) }); else TermView.hide();
+
+  // Moving a row or card drops its focus, so it is put back afterwards.
+  const focused = document.activeElement, keep = new Set();
+  for (const group of GROUPS) {
+    const list = $(`#${group}`), items = grouped.filter((f) => f.group === group).flatMap((f) => f.rows);
+    items.forEach(({ s, depth }, i) => {
+      let li = rows.get(s.id);
+      if (!li) rows.set(s.id, li = makeRow(s));
+      keep.add(s.id);
+      if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null);
+      updateRow(li, s, now, depth);
+    });
+    list.hidden = list.previousElementSibling.hidden = !items.length;
+  }
+  for (const [id, li] of rows) if (!keep.has(id)) { li.remove(); rows.delete(id); }
+  if (agentId) showAgent(owner(), agentId); else panel.close();
+  if (focused !== document.activeElement && !panel.dialog.open) {
+    const back = focused.isConnected ? focused : focused.dataset?.agent && $(`#body [data-agent="${CSS.escape(focused.dataset.agent)}"]`);
+    back?.focus({ preventScroll: true });
+  }
+
+  const off = all.filter((s) => hidden.has(s.id)).length;
+  $('#none').hidden = !!shown.length;
+  put($('#none'), off ? 'Every session is hidden.' : 'No session was active in the last 24 hours.');
+  $('#show-hidden').hidden = !off;
+  put($('#show-hidden'), showHidden ? 'Stop showing hidden' : `Show ${off} hidden`);
+  set($('#show-hidden'), { 'aria-pressed': showHidden });
+  Dash.live(sessions, openIds, openId);
+}
+
+/* ---------- Scrolling ---------- */
+// Only a click that opens a session comes here, never a poll. As elsewhere, nothing glides after a key.
+const scroller = $('#body');
+const giveRoom = (px) => scroller.style.setProperty('--room', `${Math.max(0, px)}px`);
+let goal = null; // { id, y }: the session of a glide that has not arrived, and where it goes
+// Meanwhile the browser must not correct the position for a change of the layout: that moves the goal too.
+const setGoal = (to) => { goal = to; scroller.style.overflowAnchor = to ? 'none' : ''; };
+const topOf = (li) => Math.max(0, scroller.scrollTop + li.getBoundingClientRect().top - scroller.getBoundingClientRect().top - parseFloat(getComputedStyle(scroller).paddingTop));
+function bringUp(id, glide = !Dash.keyed()) {
+  const li = rows.get(id);
+  // Beside a terminal on a small screen there is no list.
+  if (!li?.offsetParent) return;
+  const high = scroller.clientHeight;
+  giveRoom(high); // now it certainly scrolls, so its height can be read
+  const to = topOf(li);
+  // Not less than what is in view now, which would jump. The rest goes when the glide ends.
+  giveRoom(Math.max(to, scroller.scrollTop) + high - (scroller.scrollHeight - high));
+  setGoal(Math.abs(to - scroller.scrollTop) < 2 ? null : { id, y: to });
+  scroller.scrollTo({ top: to, behavior: glide && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant' });
+}
+// Takes back the room that is out of view, once nothing has moved for a moment: during a scroll of the user it
+// would cut that short. This can also be the end of an earlier scroll, while a glide has just begun: then it
+// leaves what the glide needs.
+let still = 0;
+scroller.addEventListener('scroll', () => {
+  clearTimeout(still);
+  still = setTimeout(() => {
+    if (goal && Math.abs(scroller.scrollTop - goal.y) < 2) {
+      const { id } = goal, li = rows.get(id);
+      setGoal(null);
+      // Something above it changed on the way, as when a session joined the list.
+      if (li?.offsetParent && Math.abs(topOf(li) - scroller.scrollTop) > 2) return bringUp(id);
+    }
+    const room = parseFloat(scroller.style.getPropertyValue('--room')) || 0;
+    if (room) giveRoom(room - (scroller.scrollHeight - scroller.clientHeight - Math.max(scroller.scrollTop, goal?.y ?? 0)));
+  }, 300);
+});
+// The browser would go on with a glide while the user scrolls.
+for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) scroller.addEventListener(type, () => {
+  if (!goal) return;
+  setGoal(null);
+  scroller.scrollTo({ top: scroller.scrollTop, behavior: 'instant' });
+}, { passive: true });
+
+function openSession(id) {
+  const s = sessions.find((x) => x.id === id), terminal = s && viewOf(s) === 'terminal';
+  // Choosing the session of the terminal again leaves it open.
+  change(() => {
+    if (!terminal && openIds.delete(id)) { if (openId === id) openId = lastOpen(); }
+    else openIds.add(openId = id);
+    agentId = null;
+  });
+  const row = rows.get(id);
+  if (openIds.has(id)) bringUp(id);
+  else { setGoal(null); giveRoom(0); row?.scrollIntoView({ block: 'nearest' }); }
+  if (terminal) TermView.focus(); else row?.querySelector('.open').focus({ preventScroll: true });
+}
+
+// Opens, and never closes, unlike a click on the row.
+function showSession(id) {
+  if (!openIds.has(id)) return openSession(id);
+  change(() => { openId = id; });
+  bringUp(id);
+  if (isTerminal(id)) TermView.focus();
+}
+Dash.onLive(showSession);
+
+function toggleHidden(id) {
+  const s = sessions.find((x) => x.id === id), was = openIds.has(id), list = $$('.open'), at = list.indexOf(rows.get(id).querySelector('.open')), near = list[at + 1] || list[at - 1];
+  const save = () => { try { localStorage.setItem(HIDDEN, JSON.stringify([...hidden])); } catch {} };
+  const focus = () => (rows.get(id)?.querySelector('.open') || (near?.isConnected ? near : null) || $('#show-hidden')).focus();
+  if (hidden.delete(id)) {
+    save();
+    render();
+    focus();
+    return toast(`“${titleOf(s)}” is back in the list.`);
+  }
+  hidden.add(id);
+  save();
+  change(() => { if (!showHidden && openIds.delete(id)) agentId = null; });
+  focus();
+  toast(`Hid “${titleOf(s)}”.`, () => {
+    hidden.delete(id);
+    save();
+    change(() => { if (was) openIds.add(openId = id); });
+    focus();
+  });
+}
+
+/* ---------- Side panel ---------- */
+const picked = () => $(`#body [data-agent="${CSS.escape(agentId || '')}"]`);
+// The panel covers part of the page, so the selected card may have to come back into view.
+function revealPicked() {
+  const node = picked();
+  if (node?.closest('.stage')) node.closest('.row').inside.canvas.reveal(node.dataset.node);
+  else node?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+RunsDraw.setup({
+  agent: (id) => { change(() => { agentId = agentId === id ? null : id; }); revealPicked(); },
+  step(by) {
+    const list = order(owner()), next = list[list.findIndex((a) => a.id === agentId) + by];
+    if (next) { change(() => { agentId = next.id; }); revealPicked(); }
+  },
+  closed() {
+    const node = picked();
+    if (agentId) change(() => { agentId = null; });
+    node?.focus({ preventScroll: true });
+  },
+  mode(mode) {
+    // A row above may change height too, so the pressed button is held where it was.
+    if (mode === 'terminal') { change(() => { modes.set(openId = used, mode); agentId = null; }); setGoal(null); giveRoom(0); return TermView.focus(); }
+    const button = document.activeElement, top = button.getBoundingClientRect().top;
+    change(() => modes.set(openId = used, mode));
+    if (button !== document.body) $('#body').scrollTop += button.getBoundingClientRect().top - top;
+  },
+  again: (id) => newSession(id),
+  stop: (id, agent) => stopWork(id, agent).then(toast),
+  close: closeSession,
+  session: showSession,
+});
+$('#body').after(TermView.pane);
+TermView.setup({
+  stop: () => stopWork(openId, null),
+  back() { const id = openId; change(() => { openId = null; }); rows.get(id)?.querySelector('.open').focus(); },
+  details() { const id = openId; change(() => modes.set(id, 'steps')); bringUp(id); rows.get(id)?.querySelector('.open').focus({ preventScroll: true }); },
+});
+
+// Says what happened. The server refuses when it cannot tell for sure what it would stop.
+async function stopWork(session, agent) {
+  try {
+    const { message } = await post('/api/stop', { session, agent });
+    poll();
+    return message;
+  } catch (e) { return e.message; }
+}
+
+async function closeSession(s) {
+  try {
+    const { message } = await post('/api/close-session', { terminal: s.terminal.id });
+    toast(s.terminal.only ? message : `${message} To go on with it, use “Copy resume command”.`);
+  } catch (e) { toast(`Not closed. ${e.message}`); }
+  await poll();
+  // The button that had the focus is gone.
+  const row = rows.get(s.id)?.querySelector('.open');
+  if (document.activeElement === document.body) (row?.offsetParent ? row : $('#pane .back')).focus({ preventScroll: true });
+}
+
+/* ---------- New session ---------- */
+// Folders are sent as the id of a session that ran there; the server looks up the path itself.
+function newSession(id) {
+  const folders = new Map();
+  // A session that only runs here is not in the logs, so the server would not know it.
+  for (const s of sessions) if (s.cwd && !s.terminal?.only && (!folders.has(s.cwd) || s.id === id)) folders.set(s.cwd, s.id);
+  const select = $('#new-folder');
+  select.replaceChildren(new Option('Choose a folder', ''), ...[...folders].sort(([a], [b]) => a.localeCompare(b)).map(([dir, s]) => new Option(dir, s)));
+  select.value = [...folders.values()].includes(id) ? id : '';
+  const prompt = $('#new-prompt');
+  prompt.value = id ? `Continued from: ${id}\nTopic: ` : '';
+  put($('#new-error'), TOKEN.startsWith('{{') ? 'Restart the dashboard server, then reload this page, to open sessions.' : '');
+  $('#new-tool [value="claude"]').checked = true;
+  askPrompt();
+  $('#new-dialog').showModal();
+  prompt.focus();
+  prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+}
+
+const toolOf = () => $('#new-tool :checked').value;
+function askPrompt() {
+  const shell = toolOf() === 'shell';
+  $('#new-ask').hidden = $('#new-prompt').disabled = shell;
+}
+
+async function post(address, body) {
+  const res = await fetch(address, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-open-token': TOKEN },
+    body: JSON.stringify(body),
+  });
+  const answer = await res.json();
+  if (!res.ok) throw new Error(answer.message);
+  return answer;
+}
+
+// Opens a terminal that was just started, as soon as the list has it.
+function showStarted(id) {
+  wanted = id;
+  return poll();
+}
+function openWanted() {
+  const s = wanted && sessions.find((x) => x.terminal?.id === wanted);
+  if (!s) return;
+  wanted = null;
+  if (hidden.delete(s.id)) try { localStorage.setItem(HIDDEN, JSON.stringify([...hidden])); } catch {}
+  change(() => { openIds.add(openId = s.id); agentId = null; modes.set(s.id, 'terminal'); });
+  TermView.focus();
+}
+
+async function startSession(event) {
+  event.preventDefault();
+  const button = $('#new-open');
+  if (button.disabled) return;
+  button.disabled = true;
+  put($('#new-error'), '');
+  try {
+    const { terminal } = await post('/api/open-session', { tool: toolOf(), prompt: $('#new-prompt').value, session: $('#new-folder').value });
+    $('#new-dialog').close();
+    showStarted(terminal);
+  } catch (e) {
+    put($('#new-error'), `Not started. ${e.message}`);
+  }
+  button.disabled = false;
+}
+
+/* ---------- Polling ---------- */
+let again = false; // a poll was asked for while one was running
+async function poll() {
+  clearTimeout(timer);
+  if (loading) again = true;
+  if (document.hidden || loading) return;
+  loading = true;
+  again = false;
+  try {
+    const res = await fetch('/api/runs');
+    if (!res.ok) throw new Error(res.status);
+    sessions = (await res.json()).sessions;
+    if (!loaded) {
+      loaded = true;
+      const asks = location.hash === '#new';
+      if (asks) { openId = agentId = null; openIds.clear(); }
+      // With no address the top session opens, as it is the one that needs the user.
+      else if (!location.hash) {
+        // Not a terminal: opening it here changes its size for whoever uses it now.
+        const top = families(listed().filter((s) => !s.terminal)).sort((a, b) => GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group))[0];
+        openId = top?.rows.find(({ s }) => groupOf(s) === top.group).s.id ?? null;
+        if (openId) openIds.add(openId);
+      }
+      render();
+      // An address from a link, as from the sidebar of another page: its row may be far down.
+      if (!history.state && location.hash) bringUp(openId, false);
+      history.replaceState(entry(), '', address());
+      if (asks) newSession();
+    } else render();
+    openWanted();
+    put($('#status'), '');
+  } catch (e) {
+    put($('#status'), `Could not load sessions (${e.message}). Retrying.`);
+  }
+  loading = false;
+  if (again) return poll();
+  if (!document.hidden) timer = setTimeout(poll, POLL_MS);
+}
+
+// The open row last touched decides which one the keys and the address follow. Beside a terminal it
+// waits for a choice of view, so that reading another row does not close the terminal.
+for (const type of ['click', 'focusin']) $('#body').addEventListener(type, (e) => {
+  const id = e.target.closest('.row')?.firstChild.dataset.session;
+  if (!openIds.has(id)) return;
+  used = id;
+  if (!isTerminal(openId)) openId = id;
+}, true);
+$('#new-session').onclick = () => newSession();
+$('#new-form').onsubmit = startSession;
+$('#new-tool').onchange = askPrompt;
+$('#new-cancel').onclick = () => $('#new-dialog').close();
+$('#show-hidden').onclick = () => change(() => { showHidden = !showHidden; });
+Dash.onKeys(panel, (key, e) => {
+  const canvas = rows.get(openId)?.inside?.canvas, mode = current() ? viewOf(current()) : 'steps', focused = document.activeElement.dataset.session;
+  if (mode === 'canvas' && canvas?.key(e)) return;
+  if (key === 'j' || key === 'k') Dash.walk($$('.open'), key === 'j' ? 1 : -1);
+  else if (key === 'v' && openId) change(() => modes.set(openId, MODES[(MODES.indexOf(mode) + 1) % MODES.length]));
+  else if (key === 'n') newSession();
+  else if (key === 'h' && (focused || openId)) toggleHidden(focused || openId);
+  else if (key === '/') location.href = '/skills#search';
+  else if (key === 'Escape' && openId) openSession(openId);
+  else return false;
+});
+addEventListener('popstate', () => { readAddress(); render(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) clearTimeout(timer); else poll(); });
+if (location.hash !== '#new') readAddress();
+poll();
+</script>
+</body>
+</html>

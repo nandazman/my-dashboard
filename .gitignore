@@ -1,0 +1,20 @@
+# Build output
+target/
+/app/gen/
+
+# Test runs: logs, session text and screenshots of a real desktop
+/test-evidence/
+
+# Design mockups. Only the source of the cat is kept: designs/sprite/cat/export.js draws app/sprites/calico from it.
+/designs/*
+!/designs/sprite/
+/designs/sprite/*
+!/designs/sprite/cat/
+/designs/sprite/cat/*.png
+
+# Local tools, settings and logs
+/.gstack/
+/.claude/
+.env
+.env.*
+*.log
