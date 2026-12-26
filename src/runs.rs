@@ -1,7 +1,7 @@
 //! Sessions active in the last 24 hours, plus older ones that ran sub-agents, read from the Claude Code logs.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -892,6 +892,8 @@ pub struct Scanner {
 impl Scanner {
     pub fn scan(&mut self, root: &Path, now: f64, live: &Live) -> Scan {
         let mut scan = Scan::default();
+        // A copied project folder repeats ids. Each copy is read on its own, so its maps stay together.
+        let mut copies = BTreeMap::<String, Scan>::new();
         for (project, is_dir) in list(root) {
             if !is_dir {
                 continue;
@@ -906,9 +908,27 @@ impl Scanner {
                 };
                 // A sub-agent transcript is not a session.
                 if !id.starts_with("agent-") && seen.insert(id.to_string()) {
-                    self.session(&mut scan, &dir, &project, id, now, live.get(id));
+                    let mut copy = Scan::default();
+                    self.session(&mut copy, &dir, &project, id, now, live.get(id));
+                    let Some(found) = copy.sessions.first() else {
+                        continue;
+                    };
+                    if copies
+                        .get(id)
+                        .is_none_or(|c| c.sessions[0].last_activity < found.last_activity)
+                    {
+                        copies.insert(id.into(), copy);
+                    }
                 }
             }
+        }
+        for copy in copies.into_values() {
+            scan.sessions.extend(copy.sessions);
+            scan.by_id.extend(copy.by_id);
+            scan.by_session.extend(copy.by_session);
+            scan.chats.extend(copy.chats);
+            scan.refs.extend(copy.refs);
+            scan.files.extend(copy.files);
         }
         scan.sessions
             .sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
