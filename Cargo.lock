@@ -13,6 +13,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "portable-pty",
  "regex",
  "rusqlite",

@@ -211,6 +211,28 @@ async fn claude_main(t: &Terminal) -> Result<(), String> {
 
 /// Stops `agent`, or else the main chat. Err says why not, for the user.
 pub async fn stop(t: &Terminal, s: &Session, agent: Option<&Agent>) -> Result<String, String> {
+    if t.tool == Tool::Codex {
+        if agent.is_some() {
+            return Err("Select that sub-agent in the Codex terminal to stop it.".into());
+        }
+        return t
+            .alone(false, async {
+                let screen = t.screen();
+                if !t.codex_ready()
+                    || !screen
+                        .iter()
+                        .rev()
+                        .take(10)
+                        .any(|line| line.contains("esc to interrupt"))
+                {
+                    return Err("Nothing sent. Codex is not showing its interrupt shortcut.".into());
+                }
+                t.press(ESC).await;
+                Ok("Interrupt sent to Codex.".into())
+            })
+            .await
+            .unwrap_or_else(|| Err("Codex took too long.".into()));
+    }
     let done = match agent {
         Some(agent) => format!("Stopped “{}”.", agent.description),
         None => "Stopped the main chat.".into(),

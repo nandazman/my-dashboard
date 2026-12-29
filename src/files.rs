@@ -17,6 +17,14 @@ use crate::{js, open_session};
 const WINDOWS: bool = cfg!(windows);
 const MAX_FILE: u64 = 10 * 1024 * 1024;
 
+pub fn key_of(file: &str) -> String {
+    if WINDOWS {
+        file.to_lowercase()
+    } else {
+        file.into()
+    }
+}
+
 fn type_of(file: &str) -> Option<(&'static str, &'static str)> {
     Some(match js::extension(file).as_str() {
         ".html" | ".htm" => ("html", "text/html; charset=utf-8"),
@@ -30,7 +38,7 @@ fn type_of(file: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// Folders and files that hold keys or passwords. Too strict is fine: it only costs a preview.
-fn is_secret(file: &str) -> bool {
+pub(crate) fn is_secret(file: &str) -> bool {
     static PART: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^(\.env.*|\.ssh|\.aws|\.azure|\.gnupg|\.kube|\.docker|gcloud|\.?(credentials?|secrets?))$").unwrap()
     });
@@ -41,7 +49,7 @@ fn is_secret(file: &str) -> bool {
 }
 
 /// A full path on a drive of this computer. Not \\server\share, and no second colon, which names a hidden stream.
-fn is_local(file: &str) -> bool {
+pub(crate) fn is_local(file: &str) -> bool {
     let b = file.as_bytes();
     if WINDOWS {
         b.len() >= 3
@@ -55,6 +63,7 @@ fn is_local(file: &str) -> bool {
 }
 
 /// The path without the `\\?\` that Windows puts before it.
+#[cfg(windows)]
 fn plain(path: &Path) -> String {
     let path = path.to_string_lossy();
     match path.strip_prefix(r"\\?\UNC\") {
@@ -65,6 +74,7 @@ fn plain(path: &Path) -> String {
 
 /// The path with its links followed one by one, or None. Following a link to a network path would
 /// contact that computer and send it the user's name and password hash, so each target is checked first.
+#[cfg(windows)]
 fn followed(file: &str) -> Option<String> {
     let mut at = file.to_string();
     for _ in 0..40 {
@@ -72,7 +82,7 @@ fn followed(file: &str) -> Option<String> {
             return None;
         }
         at = js::normalize(&at);
-        let (root, rest) = at.split_at(if WINDOWS { 3 } else { 1 });
+        let (root, rest) = at.split_at(3);
         let mut dir = PathBuf::from(root);
         let mut parts = rest.split(['/', MAIN_SEPARATOR]).filter(|p| !p.is_empty());
         let mut target = None;
@@ -98,7 +108,19 @@ fn followed(file: &str) -> Option<String> {
 
 /// The real path of an existing local file or folder, or None.
 pub fn local_path(file: &str) -> Option<String> {
+    #[cfg(windows)]
     let real = plain(&fs::canonicalize(followed(file)?).ok()?);
+    #[cfg(unix)]
+    let real = {
+        if !is_local(file) {
+            return None;
+        }
+        fs::canonicalize(file)
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok()?
+    };
     is_local(&real).then_some(real)
 }
 
@@ -125,9 +147,9 @@ pub fn previewable(file: &str) -> Option<Shown> {
 /// The same, for a file that is only named in a text: it must also be in one of these folders.
 pub fn previewable_in(file: &str, folders: &[Option<&str>]) -> Option<Shown> {
     let found = previewable(file)?;
-    let real = found.real.to_string_lossy().to_lowercase();
+    let real = key_of(&found.real.to_string_lossy());
     let inside = |dir: &str| {
-        let root = local_path(dir)?.to_lowercase();
+        let root = key_of(&local_path(dir)?);
         let rest = real.strip_prefix(root.trim_end_matches(MAIN_SEPARATOR))?;
         rest.starts_with(MAIN_SEPARATOR).then_some(())
     };
@@ -137,7 +159,7 @@ pub fn previewable_in(file: &str, folders: &[Option<&str>]) -> Option<Shown> {
 
 /// A folder in which a session wrote a file. An image in it may be shown when a text only names it.
 pub struct Root {
-    /// The real path in lower case, with a separator at the end.
+    /// The real path (lowercase on Windows), with a separator at the end.
     dir: String,
     /// Also what is in its subfolders.
     deep: bool,
@@ -156,9 +178,9 @@ pub fn root_of(written: &str) -> Option<Root> {
     Some(Root { dir, deep })
 }
 
-/// In lower case, with a separator at the end.
+/// Lowercase on Windows, with a separator at the end.
 fn ended(dir: &str) -> String {
-    let dir = dir.trim_end_matches(MAIN_SEPARATOR).to_lowercase();
+    let dir = key_of(dir.trim_end_matches(MAIN_SEPARATOR));
     format!("{dir}{MAIN_SEPARATOR}")
 }
 
@@ -185,7 +207,7 @@ pub fn repository_of(written: &str) -> Option<Root> {
 /// For an image that is only named in a text: it must be in one of these folders.
 pub fn image_in(file: &str, roots: &[Root]) -> Option<Shown> {
     let found = previewable(file).filter(|f| f.preview == "image")?;
-    let real = found.real.to_string_lossy().to_lowercase();
+    let real = key_of(&found.real.to_string_lossy());
     let inside = |root: &Root| {
         let rest = real.strip_prefix(&root.dir);
         rest.is_some_and(|rest| root.deep || !rest.contains(MAIN_SEPARATOR))
@@ -236,7 +258,10 @@ pub fn open_folder(dir: &str) -> io::Result<()> {
             command.args(&fake[1..]);
             command
         }
+        #[cfg(windows)]
         None => Command::new(skills::program("explorer.exe")?),
+        #[cfg(unix)]
+        None => Command::new(skills::program("xdg-open")?),
     };
     #[cfg(windows)]
     if fake.is_none() && !dir.ends_with('\\') {
@@ -252,6 +277,7 @@ pub fn open_folder(dir: &str) -> io::Result<()> {
 
 /// `C:\...\brave.exe`, `--single-argument` and the address, from the registry line
 /// `"C:\...\brave.exe" --single-argument %1`.
+#[cfg(any(test, windows))]
 fn browser_args(line: &str, url: &str) -> Option<Vec<String>> {
     static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]*)"|(\S+)"#).unwrap());
     static PROGRAM: LazyLock<Regex> =
@@ -312,14 +338,16 @@ fn default_browser(url: &str) -> Option<Vec<String>> {
 }
 
 #[cfg(not(windows))]
-fn default_browser(_url: &str) -> Option<Vec<String>> {
-    None
+fn default_browser(url: &str) -> Option<Vec<String>> {
+    Some(vec!["xdg-open".into(), url.into()])
 }
 
 /// The `file:` address of a full path, in which spaces, quotes and "%" are encoded.
 fn file_url(path: &str) -> String {
     let mut url = String::from("file:///");
-    for b in path.replace('\\', "/").trim_start_matches('/').bytes() {
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    for b in path.trim_start_matches('/').bytes() {
         if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/[]".contains(&b) {
             url.push(b as char);
         } else {
@@ -366,6 +394,25 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn preserves_unix_paths_and_case_in_preview_roots() {
+        assert_eq!(file_url(r"/tmp/a\b #.html"), "file:///tmp/a%5Cb%20%23.html");
+        let dir = std::env::temp_dir().join(format!("preview-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        fs::create_dir(at("App")).unwrap();
+        fs::create_dir(at("app")).unwrap();
+        fs::write(at("app/image.png"), "x").unwrap();
+        std::os::unix::fs::symlink("../app/image.png", at("App/link.png")).unwrap();
+        let roots = [root_of(&at("App/file.txt")).unwrap()];
+        assert!(image_in(&at("App/link.png"), &roots).is_none());
+        assert!(previewable_in(&at("app/image.png"), &[Some(&at("App"))]).is_none());
+        assert!(previewable_in(&at("app/image.png"), &[Some(&at("app"))]).is_some());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
     #[test]
     fn encodes_a_path_as_a_file_address() {
         // Expected values printed by Node's pathToFileURL.

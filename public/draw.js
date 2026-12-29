@@ -184,7 +184,7 @@ const RunsDraw = (() => {
   }
 
   /* ---------- Which session it is ---------- */
-  const TOOLS = { claude: 'Claude', opencode: 'opencode', shell: 'Shell' };
+  const TOOLS = { claude: 'Claude', codex: 'Codex', opencode: 'opencode', shell: 'Shell' };
   const toolName = (s) => { const tool = s.terminal?.tool ?? s.source ?? 'claude'; return TOOLS[tool] ?? tool; };
   // Where it was opened.
   const OPENED = { app: 'in this app', dash: 'in your terminal', outside: 'outside the dashboard' };
@@ -209,7 +209,7 @@ const RunsDraw = (() => {
   /* ---------- Stop and close ---------- */
   // Only the server's own terminals can be stopped from here. "unknown" is quiet, as during a long command.
   const runsHere = (s) => !!s.terminal && s.terminal.exited === null;
-  const canStop = (s, a) => runsHere(s) && (isOpen(a) || (a.status === 'unknown' && s.status === 'active'));
+  const canStop = (s, a) => s.source !== 'codex' && runsHere(s) && (isOpen(a) || (a.status === 'unknown' && s.status === 'active'));
   // The first click asks, the second acts. Cancel comes first, so that a double click does nothing.
   // words: the button, the button that confirms, and what shows meanwhile.
   function makeConfirm([text, confirm, busy], testId, act) {
@@ -252,7 +252,7 @@ const RunsDraw = (() => {
   }
   const makeStop = (session, agent, testId) => makeConfirm(['Stop', 'Confirm stop', 'Stopping…'], testId, () => go.stop(session, agent));
 
-  // For claude or opencode in a terminal of the server.
+  // For a program running in a terminal of the server.
   function makeClose(testId) {
     let now = null;
     const box = makeConfirm(['Close session', 'Confirm close', 'Closing…'], testId, () => go.close(now)), update = box.update;
@@ -260,11 +260,11 @@ const RunsDraw = (() => {
     box.firstChild.className = 'btn quiet';
     box.update = (s) => {
       now = s;
-      const t = s.terminal, name = t?.tool === 'claude' ? 'Claude' : 'opencode';
+      const t = s.terminal, name = toolName(s);
       update(runsHere(s) && t.tool !== 'shell', 'Close session', t && [
         `Ends ${name} and what it started.`,
         t.only ? 'Nothing is recorded yet, so it cannot be resumed.' : 'The history stays, so you can resume it.',
-        t.dash && 'Its terminal tab closes too, with everything that runs in that tab.',
+        t.dash && document.documentElement.dataset.os === 'windows' && 'Its terminal tab closes too, with everything that runs in that tab.',
       ].filter(Boolean).join(' '));
     };
     return box;
@@ -472,7 +472,7 @@ const RunsDraw = (() => {
     terminal.type = 'button';
     terminal.dataset.testId = `session-open-terminal-${id}`;
     terminal.onclick = () => go.mode('terminal');
-    acts.append(copy, makeResume(`runs-resume-${id}`), again, terminal, makeStop(s.id, null, `session-stop-${id}`), makeClose(`session-close-${id}`));
+    acts.append(copy, makeResume(`runs-resume-${id}`, s.source === 'codex'), again, terminal, makeStop(s.id, null, `session-stop-${id}`), makeClose(`session-close-${id}`));
     tools.append(toggle, acts);
     const from = el('p'), link = el('button', 'link');
     link.type = 'button';
@@ -491,10 +491,10 @@ const RunsDraw = (() => {
   }
 
   // Asks first only if another program may still write to the session.
-  function makeResume(testId) {
+  function makeResume(testId, codex) {
     let now = null;
     const resume = () => go.resume(now.id);
-    const box = makeConfirm(['Resume', 'Confirm resume', 'Resuming…'], testId, resume), update = box.update;
+    const box = makeConfirm([codex ? 'Resume in terminal' : 'Resume', 'Confirm resume', 'Resuming…'], testId, resume), update = box.update;
     const first = box.firstChild, ask = first.onclick;
     const atOnce = async () => { first.disabled = true; await resume(); first.disabled = false; };
     box.classList.add('shut');
@@ -503,16 +503,14 @@ const RunsDraw = (() => {
       now = s;
       const elsewhere = s.opened === 'outside' || s.status !== 'idle';
       first.onclick = elsewhere ? ask : atOnce;
-      update(!runsHere(s) && !!s.resume, 'Resume', elsewhere ? 'It may still be running outside the app. Two programs would then write to the same session.' : '');
+      update(!runsHere(s) && !!s.resume, codex ? 'Resume in terminal' : 'Resume', elsewhere ? 'It may still be running outside the app. Two programs would then write to the same session.' : '');
     };
     return box;
   }
 
   // ctx: mode, picked (agent id), now, project, parent { id, title, listed } or null, info (from /api/session) or null.
   function updateInside(node, s, ctx) {
-    const [question, result, local, tools, view, request] = node.children, { picked, now, info } = ctx;
-    // opencode has only the steps, if there were sub-agents, and the references.
-    const opencode = s.source === 'opencode', mode = !opencode ? ctx.mode : s.agents.length && ctx.mode !== 'references' ? 'steps' : 'references';
+    const [question, result, local, tools, view, request] = node.children, { picked, now, info, mode } = ctx;
     const stuck = s.agents.find((a) => a.status === 'waiting');
     const asked = s.waiting ? info?.question : null;
     question.hidden = !s.waiting && !stuck;
@@ -531,11 +529,11 @@ const RunsDraw = (() => {
     if (!result.hidden) md(result, info.result);
     drawLocal(local, result, `runs-open-local-${s.id.replace(/[^a-zA-Z0-9]+/g, '-')}`);
 
-    [...tools.firstChild.children].forEach((b, i) => { set(b, { 'aria-pressed': MODES[i] === mode }); b.hidden = opencode && MODES[i] !== 'steps' && MODES[i] !== 'references'; });
+    [...tools.firstChild.children].forEach((b, i) => set(b, { 'aria-pressed': MODES[i] === mode }));
     const alone = !s.agents.length && mode !== 'canvas' && mode !== 'references', shape = alone ? 'alone' : mode;
     if (view.dataset.shape !== shape) {
       view.dataset.shape = shape;
-      view.replaceChildren(alone ? el('p', 'empty', 'The main session did this alone, with no sub-agents.')
+      view.replaceChildren(alone ? el('p', 'empty', 'No sub-agents recorded for this session.')
         : mode === 'steps' ? Object.assign(el('ol', 'steps'), { ariaLabel: 'Flow of steps' })
         : mode === 'timeline' ? makeTimeline()
         // These two are kept while the session is listed, so pan, zoom and filters survive a change of view.
@@ -546,14 +544,12 @@ const RunsDraw = (() => {
     if (shape === 'timeline') drawTimeline(view.firstChild, s, picked, now);
     if (shape === 'canvas') node.canvas.draw(sessionGraph(s, picked, now));
     if (shape === 'references') node.refs.update(s);
-    // "Continue in new session" would start claude.
     const [copy, resume, again, terminal, stop, close] = tools.lastChild.children;
     resume.update(s);
     terminal.hidden = !s.terminal;
     stop.update(runsHere(s) && !!s.mainWorking && !s.waiting, 'Stop the main chat');
     close.update(s);
-    again.hidden = opencode;
-    tools.firstChild.hidden = opencode && !s.agents.length;
+    again.hidden = !s.cwd;
     copy.hidden = !s.resume;
     // Set on each draw: the folder can disappear while the row is open.
     copy.onclick = () => copyText(s.resume);
@@ -601,7 +597,9 @@ const RunsDraw = (() => {
       const run = await res.json();
       // Another sub-agent may have been opened while this one was loading.
       if (mine !== asked) return;
-      md(input, run.prompt || 'No brief recorded.');
+      md(input, run.prompt || (run.promptEncrypted
+        ? 'Codex encrypted this brief in the local log. The dashboard can’t display its text.'
+        : 'No brief recorded.'));
       putOutput(run.report || (a.status === 'waiting' ? 'No report yet: waiting for you.' : a.status === 'running' ? 'No report yet: still running.' : 'No report recorded.'));
       viewing.status = a.status;
     } catch (e) {
@@ -645,8 +643,7 @@ const RunsDraw = (() => {
     }
     put(meta, facts(step.title, LABELS[status], took(a, now), modelOf(a)));
     meta.classList.toggle('running', status === 'running');
-    // Not counted for opencode.
-    put(extra, facts(a.agentType, a.effort && `effort ${a.effort}`, s.source !== 'opencode' && count(a.tools ?? 0, 'tool call')));
+    put(extra, facts(a.agentType, a.effort && `effort ${a.effort}`, !s.source && count(a.tools ?? 0, 'tool call')));
     extra.hidden = !extra.textContent;
     why.hidden = status !== 'waiting' || !a.waitingFor;
     put(why, a.waitingFor || '');

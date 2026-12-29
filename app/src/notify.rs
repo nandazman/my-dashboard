@@ -1,4 +1,4 @@
-//! Desktop notifications. Windows only so far; another system needs its own `prepare` and `show`.
+//! Desktop notifications.
 
 use crate::watch::{Kind, Notice};
 
@@ -59,6 +59,51 @@ mod system {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn notification((title, _, _): (String, String, String)) -> std::process::Command {
+        // Other users may see process arguments. Keep session names and prompts private.
+        let mut command = std::process::Command::new("notify-send");
+        command.args([
+            "--app-name",
+            crate::NAME,
+            "--action=default=Open dashboard",
+            "--",
+            &title,
+        ]);
+        command
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notification_arguments_omit_session_and_prompt() {
+        let cmd = notification(("Finished".into(), "Private".into(), "Secret".into()));
+        assert!(cmd.get_args().any(|arg| arg == "Finished"));
+        assert!(
+            !cmd.get_args()
+                .any(|arg| arg == "Private" || arg == "Secret")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn show(
+        _: &str,
+        texts: (String, String, String),
+        clicked: impl Fn() + Send + 'static,
+    ) -> Result<(), Box<dyn Error>> {
+        let child = notification(texts)
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        // An action makes notify-send wait until the notification closes.
+        std::thread::spawn(move || match child.wait_with_output() {
+            Ok(out) if !out.status.success() => log!("no notification: {}", out.status),
+            Ok(out) if out.stdout.trim_ascii() == b"default" => clicked(),
+            Ok(_) => {}
+            Err(e) => log!("no notification: {e}"),
+        });
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn show(
         _: &str,
         _: (String, String, String),

@@ -12,7 +12,12 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{files, js, meter::SkillUse, runs::native};
+use crate::{
+    files::{self, key_of},
+    js,
+    meter::SkillUse,
+    runs::native,
+};
 
 const WINDOWS: bool = cfg!(windows);
 const MAX_TEXT: usize = 200_000;
@@ -28,14 +33,6 @@ macro_rules! regex {
         static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new($re).unwrap());
         &*RE
     }};
-}
-
-fn key_of(file: &str) -> String {
-    if WINDOWS {
-        file.to_lowercase()
-    } else {
-        file.into()
-    }
 }
 
 fn is_full(file: &str) -> bool {
@@ -210,7 +207,7 @@ fn joined(base: Option<&str>, name: Option<Name>) -> Option<String> {
 }
 
 /// The images that a shell command saves with a "screenshot" command, from the folder it starts in.
-fn captures(command: &str, cwd: Option<&str>) -> Vec<String> {
+pub(crate) fn captures(command: &str, cwd: Option<&str>) -> Vec<String> {
     if !regex!("(?i)screenshot").is_match(command) {
         return Vec::new();
     }
@@ -325,6 +322,42 @@ pub struct Refs {
     typed_in: Vec<String>,
 }
 
+impl Refs {
+    /// Codex replies can include commands or credentials on the same line. Keep just the name.
+    pub fn public_mentions(&mut self, text: &str, at: &str, remaining: &mut usize) {
+        for (name, _) in mentions(text) {
+            if *remaining == 0 {
+                break;
+            }
+            if name.kind == Kind::Url {
+                if name.value.contains(['?', '#']) || name.value.ends_with("/login") {
+                    continue;
+                }
+            } else if name.full && !files::is_local(&name.value) {
+                continue;
+            }
+            if files::is_secret(&name.value) || crate::history::detail(&name.value) != name.value {
+                continue;
+            }
+            self.said.push(Said {
+                line: name.value.clone(),
+                at: at.into(),
+                name,
+            });
+            *remaining -= 1;
+        }
+    }
+
+    pub fn record(&mut self, path: String, verb: &'static str, at: &str) {
+        self.touched.push(Touched {
+            path,
+            verbs: vec![verb],
+            times: 1,
+            at: at.into(),
+        });
+    }
+}
+
 /// Follows a log. `files` lists each file written, once, in the order the writes succeeded.
 /// That order only grows, so a file keeps its index while the agent runs.
 #[derive(Default)]
@@ -378,7 +411,7 @@ impl Tracker {
                 };
                 for file in files {
                     let key = key_of(file);
-                    if verb != "captured" && self.written.insert(key.clone()) {
+                    if matches!(verb, "created" | "edited") && self.written.insert(key.clone()) {
                         self.files.push(file.clone());
                     }
                     // Resumed logs repeat entries.
@@ -410,6 +443,14 @@ impl Tracker {
     /// The files of a tool call, and what it does to them.
     fn call(b: &Value, cwd: Option<&str>) -> Option<(&'static str, Vec<String>)> {
         let (name, input) = (b["name"].as_str().unwrap_or(""), &b["input"]);
+        if name == "Read" {
+            let path = input["file_path"].as_str()?;
+            if path.len() > 1000 || path.contains(char::is_control) || !files::is_local(path) {
+                return None;
+            }
+            let path = native(path);
+            return (!files::is_secret(&path)).then(|| ("read", vec![path]));
+        }
         if ["Edit", "Write", "NotebookEdit"].contains(&name) {
             let file = match &input["file_path"] {
                 Value::Null => &input["notebook_path"],
@@ -725,7 +766,7 @@ pub fn references(sources: &Sources) -> List {
         }
     }
 
-    let by_tool = |by: &By| by.verbs.iter().any(|v| *v != "captured");
+    let by_tool = |by: &By| by.verbs.iter().any(|v| matches!(*v, "created" | "edited"));
     let mut folders = HashSet::new();
     let wrote = drafts.all.iter().filter(|d| d.by.values().any(by_tool));
     let mut wrote: Vec<String> = wrote.map(|d| d.path.clone()).collect();

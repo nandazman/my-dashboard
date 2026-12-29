@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-os="{{OS}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
@@ -71,6 +71,7 @@
   }
   @media (pointer: coarse) { .dialog .choice label { min-height: 44px; } .hide { opacity: 1; width: 44px; height: 44px; top: 0.4rem; } }
   @media (max-width: 760px) { .row { margin-left: calc(var(--depth, 0) * 1rem); } .open .sub { white-space: normal; } }
+  @media (max-width: 26rem) { .choice { display: grid; grid-template-columns: 1fr 1fr; } }
   @media (prefers-reduced-motion: reduce) { .open .chev, .dialog { transition: opacity 160ms ease; } .dialog[open] { @starting-style { transform: none; } } }
 </style>
 </head>
@@ -92,6 +93,7 @@
     <h2 id="new-title">New session</h2>
     <fieldset id="new-tool"><legend>Program</legend><div class="choice">
       <label><input type="radio" name="tool" value="claude" checked data-test-id="runs-new-session-claude">Claude</label>
+      <label><input type="radio" name="tool" value="codex" data-test-id="runs-new-session-codex">Codex</label>
       <label><input type="radio" name="tool" value="opencode" data-test-id="runs-new-session-opencode">opencode</label>
       <label><input type="radio" name="tool" value="shell" data-test-id="runs-new-session-shell">Shell</label>
     </div></fieldset>
@@ -206,7 +208,7 @@ function updateRow(li, s, now, depth) {
   mark(slot, group === 'active' ? 'running' : group);
   put(title, titleOf(s));
   title.title = titleOf(s);
-  const other = s.source; // opencode or a shell
+  const other = s.source; // Codex, opencode or a shell
   sub.title = s.opened ? '' : 'The dashboard only knows where a session was opened if it runs it, or if Claude runs it now.';
   put(sub, [
     toolName(s),
@@ -457,7 +459,7 @@ $('#body').after(TermView.pane);
 TermView.setup({
   stop: () => stopWork(openId, null),
   back() { const id = openId; change(() => { openId = null; }); rows.get(id)?.querySelector('.open').focus(); },
-  details() { const id = openId; change(() => modes.set(id, 'steps')); bringUp(id); rows.get(id)?.querySelector('.open').focus({ preventScroll: true }); },
+  details(mode) { const id = openId; change(() => modes.set(id, mode)); bringUp(id); rows.get(id)?.querySelector('.open').focus({ preventScroll: true }); },
 });
 
 // Says what happened. The server refuses when it cannot tell for sure what it would stop.
@@ -499,7 +501,8 @@ function newSession(id) {
   const prompt = $('#new-prompt');
   prompt.value = id ? `Continued from: ${id}\nTopic: ` : '';
   put($('#new-error'), TOKEN.startsWith('{{') ? 'Restart the dashboard server, then reload this page, to open sessions.' : '');
-  $('#new-tool [value="claude"]').checked = true;
+  const provider = sessions.find(s => s.id === id)?.source;
+  $('#new-tool [value="' + (provider === 'codex' || provider === 'opencode' ? provider : 'claude') + '"]').checked = true;
   askPrompt();
   $('#new-dialog').showModal();
   prompt.focus();
@@ -509,6 +512,8 @@ function newSession(id) {
 const toolOf = () => $('#new-tool :checked').value;
 function askPrompt() {
   const shell = toolOf() === 'shell';
+  $('#new-prompt').required = !shell && toolOf() !== 'codex';
+  put($('#new-ask label'), toolOf() === 'codex' ? 'Prompt (optional, leave blank to open Codex)' : 'What should it do?');
   $('#new-ask').hidden = $('#new-prompt').disabled = shell;
 }
 

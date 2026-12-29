@@ -1,16 +1,17 @@
-//! Runs the real server binary with cmd.exe in place of claude and talks to it over a WebSocket.
-#![cfg(windows)]
+//! Runs the real server binary with a shell in place of claude and talks to it over a WebSocket.
+#![cfg(any(windows, target_os = "linux"))]
 
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
+#[cfg(windows)]
+use std::{os::windows::process::CommandExt, time::Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -34,9 +35,12 @@ struct Server {
 impl Drop for Server {
     fn drop(&mut self) {
         // Killing only the server can leave its cmd.exe or conhost.exe behind.
+        #[cfg(windows)]
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &self.process.id().to_string()])
             .output();
+        #[cfg(target_os = "linux")]
+        let _ = self.process.kill();
         let _ = self.process.wait();
         let _ = fs::remove_dir_all(&self.home);
     }
@@ -65,26 +69,40 @@ impl Server {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
         let home = std::env::temp_dir().join(format!("terminal-{}-{n}", std::process::id()));
+        #[cfg(target_os = "linux")]
+        fs::create_dir(&home).unwrap();
         let log = home.join(".claude/projects/proj/here.jsonl");
         fs::create_dir_all(log.parent().unwrap()).unwrap();
         let line = json!({ "type": "user", "cwd": home, "timestamp": "2026-01-01T00:00:00.000Z", "message": { "content": "go" } });
         fs::write(log, line.to_string()).unwrap();
-        // No claude and no opencode.
-        let system = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
-        let path = std::env::join_paths([&system, &system.join("WindowsPowerShell/v1.0")]).unwrap();
-        let mut process = Command::new(program)
+        let mut command = Command::new(program);
+        #[cfg(windows)]
+        {
+            let system = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+            let path =
+                std::env::join_paths([&system, &system.join("WindowsPowerShell/v1.0")]).unwrap();
+            command
+                .env("LOCALAPPDATA", &home)
+                .env("USERPROFILE", &home)
+                .env("PATH", path)
+                .env("OPEN_SESSION_CMD", r#"["cmd.exe","/D","/Q"]"#)
+                // As the app starts it. In a new process group Ctrl+C is off.
+                .creation_flags(0x200);
+        }
+        #[cfg(target_os = "linux")]
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &home)
+            // Ignore the arguments meant for Claude.
+            .env("OPEN_SESSION_CMD", r#"["/bin/sh","-c","exec /bin/sh -i"]"#);
+        let mut process = command
             .current_dir(folder.unwrap_or(&home))
-            // The login of the tests stays out of the real folder.
-            .env("LOCALAPPDATA", &home)
-            .env("USERPROFILE", &home)
-            .env("PATH", path)
-            .env("OPEN_SESSION_CMD", r#"["cmd.exe","/D","/Q"]"#)
             .env("PORT", "0")
+            .env("CODEX_THREAD_ID", "parent")
             .env("CLAUDECODE", "1")
             .env("CLAUDE_CODE_CHILD_SESSION", "1")
             .env("CLAUDE_CODE_USE_BEDROCK", "kept")
-            // As the app starts it. In a new process group Ctrl+C is off.
-            .creation_flags(0x200)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -98,6 +116,8 @@ impl Server {
         let login = get(port, &url[address.len()..], "");
         let (_, cookie) = login.split_once("set-cookie: ").unwrap();
         let cookie = cookie.split(';').next().unwrap().to_string();
+        #[cfg(target_os = "linux")]
+        assert!(get(port, &url[address.len()..], "").starts_with("HTTP/1.1 401 "));
         let page = get(port, "/", &cookie);
         let (_, token) = page.split_once("name=\"open-token\" content=\"").unwrap();
         Self {
@@ -143,6 +163,7 @@ impl Server {
         (answer[9..12].parse().unwrap(), body)
     }
 
+    #[cfg(windows)]
     fn sessions(&self) -> Vec<Value> {
         let answer = get(self.port, "/api/runs", &self.cookie);
         let (_, body) = answer.split_once("\r\n\r\n").unwrap();
@@ -265,7 +286,38 @@ async fn rejects_wrong_token_and_origin() {
     assert_eq!(status(other.connect(&other.token, Some(&good)).await), 404);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn codex_terminal_does_not_inherit_the_parent_thread() {
+    let mut server = Server::start_as(Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs")), None);
+    server.terminal = server.open_tool("codex").unwrap();
+    let mut socket = server.attach().await;
+    send_line(&mut socket, r#"echo thread="${CODEX_THREAD_ID:-unset}""#).await;
+    read_until(&mut socket, "thread=unset").await;
+    let body = json!({ "terminal": server.terminal, "text": "hello" });
+    assert_eq!(server.post("/api/message", body).0, 409);
+    assert_eq!(server.close(&server.terminal), 200);
+    read_text(&mut socket, "exit 0").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_terminal_accepts_input_resizes_and_closes() {
+    let server = Server::start();
+    let mut socket = server.attach().await;
+    send_line(&mut socket, "pwd").await;
+    read_until(&mut socket, server.home.to_str().unwrap()).await;
+    resize(&mut socket, 101, 33).await;
+    read_text(&mut socket, "size 101 33").await;
+    send_line(&mut socket, "/usr/bin/stty size").await;
+    read_until(&mut socket, "33 101").await;
+    assert_eq!(server.close(&server.terminal), 200);
+    read_text(&mut socket, "exit 0").await;
+    assert_eq!(server.close(&server.terminal), 404);
+}
+
 /// Silent clients keep their place only until the second ping.
+#[cfg(windows)]
 #[tokio::test]
 async fn limits_terminal_clients_and_drops_silent_ones() {
     let server = Server::start();
@@ -306,6 +358,7 @@ async fn limits_terminal_clients_and_drops_silent_ones() {
 }
 
 /// portable-pty asks for a bare "conpty.dll", so a planted one in the current folder is the danger.
+#[cfg(windows)]
 #[tokio::test]
 async fn starts_a_terminal_only_with_its_own_conpty() {
     let built = Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs"));
@@ -366,6 +419,7 @@ async fn token_differs_per_start() {
     assert_ne!(Server::start().token, Server::start().token);
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn reattach_replays_output_and_keeps_the_same_process() {
     let server = Server::start();
@@ -381,6 +435,7 @@ async fn reattach_replays_output_and_keeps_the_same_process() {
     read_until(&mut second, "value-kept").await;
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn resize_reaches_the_child() {
     let server = Server::start();
@@ -397,6 +452,7 @@ async fn resize_reaches_the_child() {
     }
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn child_does_not_see_variables_meant_for_others() {
     let server = Server::start();
@@ -413,6 +469,7 @@ async fn child_does_not_see_variables_meant_for_others() {
 
 /// The ConPTY of Windows 10 gives the Shift In character (0x0F) a cell of its own. claude sends one
 /// before its first output after a pause, so the cursor was off by one and a typed space got lost.
+#[cfg(windows)]
 #[tokio::test]
 async fn shift_in_takes_no_cell() {
     let server = Server::start();
@@ -427,6 +484,7 @@ async fn shift_in_takes_no_cell() {
 }
 
 /// Starts a program that is not attached to the terminal. Tells whether it runs.
+#[cfg(windows)]
 async fn start_apart(socket: &mut Socket) -> impl Fn() -> bool + use<> {
     send_line(
         socket,
@@ -460,6 +518,7 @@ async fn start_apart(socket: &mut Socket) -> impl Fn() -> bool + use<> {
 }
 
 /// Closing the pseudo console ends only the processes attached to it, so start one that is not.
+#[cfg(windows)]
 #[tokio::test]
 async fn force_killed_server_leaves_no_process() {
     let mut server = Server::start();
@@ -490,6 +549,7 @@ async fn resize(socket: &mut Socket, cols: u16, rows: u16) {
     socket.send(Message::text(text)).await.unwrap();
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn the_terminal_has_the_size_of_who_typed_last() {
     let server = Server::start();
@@ -506,6 +566,7 @@ async fn the_terminal_has_the_size_of_who_typed_last() {
     read_text(&mut phone, "size 120 40").await;
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn ctrl_c_stops_a_command() {
     let server = Server::start();
@@ -517,6 +578,7 @@ async fn ctrl_c_stops_a_command() {
     read_until(&mut socket, "stopped").await;
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn owns_several_terminals_and_lists_them() {
     let mut server = Server::start();
@@ -558,6 +620,7 @@ async fn owns_several_terminals_and_lists_them() {
 }
 
 /// dash runs in a terminal of the server, because a test has none of its own.
+#[cfg(windows)]
 #[tokio::test]
 async fn dash_shares_a_session_that_outlives_it() {
     let mut server = Server::start();
@@ -648,6 +711,7 @@ async fn dash_shares_a_session_that_outlives_it() {
     read_until(&mut page, "kept-yes").await;
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn closes_a_session_with_all_it_started() {
     let mut server = Server::start();
@@ -695,6 +759,7 @@ async fn closes_a_session_with_all_it_started() {
 }
 
 /// The shell is cmd.exe in a terminal of the server.
+#[cfg(windows)]
 #[tokio::test]
 async fn dash_ends_its_shell_only_when_the_session_is_closed_in_the_page() {
     let server = Server::start();
@@ -735,6 +800,7 @@ async fn dash_ends_its_shell_only_when_the_session_is_closed_in_the_page() {
     }
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn dash_runs_the_program_itself_without_a_server() {
     let server = Server::start();

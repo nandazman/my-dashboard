@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::{
     asks::{self, Refused},
     auth::{self, Access, same},
-    files,
+    codex, codex_refs, files,
     hidden::Hidden,
     history::Ask,
     js,
@@ -276,6 +276,7 @@ fn page(html: &str, token: &str) -> Response {
     ];
     let html = html
         .replace("{{NONCE}}", &nonce)
+        .replacen("{{OS}}", std::env::consts::OS, 1)
         .replacen("{{OPEN_TOKEN}}", token, 1);
     (headers, html).into_response()
 }
@@ -303,11 +304,22 @@ impl Sessions {
         .unwrap_or_default()
     }
 
+    /// Recorded sessions, including those available as working directories for new terminals.
+    async fn recorded_sessions(self: &Arc<Self>, live: Arc<Live>) -> Vec<Session> {
+        let mut sessions = self.scan_with(live).await.sessions;
+        sessions.extend(self.opencode(|o| o.sessions(js::now())).await);
+        for codex in blocking(codex::sessions).await.unwrap_or_default() {
+            if !sessions.iter().any(|s| s.id == codex.id) {
+                sessions.push(codex);
+            }
+        }
+        sessions
+    }
+
     /// Everything that is listed, with the terminals that run here.
     async fn sessions(self: &Arc<Self>) -> Vec<Session> {
         let live = self.live.read().await;
-        let mut sessions = self.scan_with(live.clone()).await.sessions;
-        sessions.extend(self.opencode(|o| o.sessions(js::now())).await);
+        let mut sessions = self.recorded_sessions(live.clone()).await;
         self.terminals.show(&mut sessions, &live);
         sessions
     }
@@ -337,6 +349,11 @@ impl Sessions {
         let known = self.scan().await.refs(session).cloned();
         let (extras, sources) = match known {
             Some(sources) => (None, sources),
+            None if codex::valid_id(session) => {
+                let id = session.to_string();
+                let sources = blocking(move || codex_refs::sources(&id)).await??;
+                (None, sources)
+            }
             None => {
                 let id = session.to_string();
                 let found = self.opencode(move |o| o.extras(&id, js::now())).await;
@@ -432,14 +449,23 @@ async fn run(State(app): State<App>, query: Pairs) -> Response {
     // Looked up by id in the listed set, never by path.
     let (id, session) = (param(&query, "id"), param(&query, "session"));
     let Some(detail) = scan.detail(id, session).cloned() else {
-        let (id, session) = (id.to_string(), session.to_string());
-        let found = app.opencode(move |o| {
-            let (prompt, report) = o.run(&id, &session, js::now())?;
-            Some(json!({ "id": id, "prompt": prompt, "report": report, "files": [] }))
-        });
-        return found.await.map_or_else(
+        let (child, parent) = (id.to_string(), session.to_string());
+        let found = if codex::valid_id(session) && codex::valid_id(id) {
+            blocking(move || codex::run(&child, &parent)).await.flatten()
+        } else {
+            app.opencode(move |o| o.run(&child, &parent, js::now()))
+                .await
+                .map(|(prompt, report)| (prompt, report, false))
+        };
+        return found.map_or_else(
             || StatusCode::NOT_FOUND.into_response(),
-            |body| Json(body).into_response(),
+            |(prompt, report, encrypted)| {
+                let mut body = json!({ "id": id, "prompt": prompt, "report": report, "files": [] });
+                if encrypted {
+                    body["promptEncrypted"] = json!(true);
+                }
+                Json(body).into_response()
+            },
         );
     };
     let body = blocking(move || {
@@ -460,7 +486,13 @@ async fn session(State(app): State<App>, query: Pairs) -> Response {
     let id = param(&query, "id").to_string();
     let chat = match app.scan().await.chat(&id) {
         Some(chat) => Some(chat),
-        None => app.opencode(move |o| o.chat(&id, js::now())).await,
+        None => {
+            let key = id.clone();
+            match app.opencode(move |o| o.chat(&key, js::now())).await {
+                Some(chat) => Some(chat),
+                None => blocking(move || codex::chat(&id)).await.flatten(),
+            }
+        }
     };
     chat.map_or_else(
         || StatusCode::NOT_FOUND.into_response(),
@@ -507,6 +539,11 @@ async fn history(State(app): State<App>, query: Pairs) -> Response {
                 found.map(|found| json!(found))
             };
             blocking(read).await.flatten()
+        }
+        None if codex::valid_id(&session) => {
+            blocking(move || crate::codex_history::read(&session, &agent, &step, &ask))
+                .await
+                .flatten()
         }
         None => {
             let read = move |o: &mut Opencode| {
@@ -700,7 +737,7 @@ async fn post_close(
     })
 }
 
-/// Ends claude or opencode in a terminal of this server. It is named by terminal, not by session:
+/// Ends Claude, Codex or opencode in a terminal of this server. It is named by terminal, not by session:
 /// Claude Code can go on to another session in the same terminal.
 async fn close_session(app: &App, body: &Value) -> Reply {
     let terminal = app
@@ -767,6 +804,12 @@ async fn answer_prompt(app: &App, body: Value) -> Reply {
         let message = "That session does not run in this app.";
         return (StatusCode::NOT_FOUND, message.into());
     };
+    if terminal.tool == Tool::Codex {
+        return (
+            StatusCode::CONFLICT,
+            "Answer directly in the Codex terminal.".into(),
+        );
+    }
     if terminal.tool == Tool::Claude {
         terminal.asks.settle(&*app.live.fresh().await);
     }
@@ -884,7 +927,9 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
         return fail(StatusCode::BAD_REQUEST, "Unknown program.");
     };
     let prompt = body["prompt"].as_str().unwrap_or("");
-    if tool != Tool::Shell && (js::trim(prompt).is_empty() || prompt.contains('\0')) {
+    if (matches!(tool, Tool::Claude | Tool::Opencode) && js::trim(prompt).is_empty())
+        || (tool != Tool::Shell && prompt.contains('\0'))
+    {
         return fail(StatusCode::BAD_REQUEST, "Write a prompt first.");
     }
     if prompt.encode_utf16().count() > MAX_PROMPT {
@@ -892,8 +937,7 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
         return fail(StatusCode::PAYLOAD_TOO_LARGE, &message);
     }
     // The folder comes from the logs, by session id. A path in the request is never used.
-    let mut sessions = app.scan().await.sessions;
-    sessions.extend(app.opencode(|o| o.sessions(js::now())).await);
+    let sessions = app.recorded_sessions(app.live.read().await).await;
     let Some(known) = sessions.into_iter().find(|s| body["session"] == *s.id) else {
         return fail(StatusCode::NOT_FOUND, "Unknown session.");
     };

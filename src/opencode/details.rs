@@ -77,6 +77,7 @@ fn blocks(id: &str, part: &Value, dir: &Path) -> Vec<Value> {
     };
     let mut calls: Vec<(&str, Option<Value>)> = Vec::new();
     match tool {
+        "read" => calls.push(("Read", file(named))),
         "write" => calls.push(("Write", file(named))),
         "edit" => calls.push(("Edit", file(named))),
         "apply_patch" => {
@@ -131,7 +132,7 @@ pub(super) fn refs(
     spoken: Option<&HashSet<String>>,
 ) -> Result<Arc<Refs>> {
     let mut track = Tracker::default();
-    let filter = "kind = 'text' OR tool IN ('write', 'edit', 'apply_patch', 'patch', 'bash', 'shell') OR tool LIKE '%screenshot%'";
+    let filter = "kind = 'text' OR tool IN ('read', 'write', 'edit', 'apply_patch', 'patch', 'bash', 'shell') OR tool LIKE '%screenshot%'";
     db.parts(session, None, filter, |id, message, part| {
         let time = |t: &Value| t["end"].as_f64().or(t["start"].as_f64()).map(js::iso);
         if part["type"] == "text" {
@@ -157,4 +158,23 @@ pub(super) fn refs(
         track.hear(&report, Some(&at));
     }
     Ok(track.done().1)
+}
+
+#[test]
+fn reads_are_references_not_writes() {
+    let dir = std::env::temp_dir();
+    let mut tracker = Tracker::default();
+    for path in ["example.rs", ".env"] {
+        let part = json!({"tool":"read","state":{"status":"completed","input":{"path":path}}});
+        tracker.read(&blocks(path, &part, &dir), dir.to_str(), None);
+    }
+    let (writes, log) = tracker.done();
+    assert!(writes.is_empty());
+    let list = crate::refs::references(&crate::refs::Sources {
+        logs: vec![(None, log)],
+        ..Default::default()
+    });
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(json!(list.items)[0]["name"], "example.rs");
+    assert_eq!(json!(list.items)[0]["written"], false);
 }

@@ -5,6 +5,9 @@
 
 mod asks;
 mod auth;
+mod codex;
+mod codex_history;
+mod codex_refs;
 #[cfg(windows)]
 mod conpty;
 mod files;
@@ -168,7 +171,14 @@ async fn stop_requested() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 async fn stop_requested() -> std::io::Result<()> {
-    tokio::signal::ctrl_c().await
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+        _ = hangup.recv() => Ok(()),
+    }
 }

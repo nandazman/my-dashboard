@@ -2,7 +2,9 @@
 // the app sends what the mouse does as messages, and is told which parts of the window should catch it (popup.rs).
 const $ = (q, n = document) => n.querySelector(q);
 const el = (tag, className = '', text = '') => Object.assign(document.createElement(tag), { className, textContent: text });
-const send = (message) => window.__TAURI_INTERNALS__.invoke('popup', { message });
+const send = (message) => window.__TAURI_INTERNALS__
+  ? window.__TAURI_INTERNALS__.invoke('popup', { message })
+  : window.webkit.messageHandlers.calico.postMessage(JSON.stringify(message));
 const ICONS = {
   permission: '<circle cx="8" cy="8" r="6.5"/><path d="M8 4.8v3.9M8 11.2v.01" stroke-width="1.9"/>',
   answer: '<circle cx="8" cy="8" r="6.5"/><path d="M6.2 6.3a1.8 1.8 0 1 1 2.6 1.6c-.5.3-.8.6-.8 1.1M8 11.2v.01" stroke-width="1.7"/>',
@@ -169,10 +171,10 @@ function confirmed([text, sure, busy], testId, act, ready = () => true) {
   return box;
 }
 
-const WHAT_CLOSES = ({ tool, only, dash }) => [
-  `Ends ${tool === 'claude' ? 'Claude' : 'opencode'} and what it started.`,
+const WHAT_CLOSES = ({ only, dash }, name) => [
+  `Ends ${name} and what it started.`,
   only ? 'Nothing is recorded yet, so it cannot be resumed.' : 'The history stays, so you can resume it.',
-  dash && 'Its terminal tab closes too, with everything that runs in that tab.',
+  dash && window.__TAURI_INTERNALS__ && 'Its terminal tab closes too, with everything that runs in that tab.',
 ].filter(Boolean).join(' ');
 
 /* What a program asks. A prompt never changes, so its card is made once and keeps what the user chose.
@@ -355,14 +357,13 @@ function card() {
       one.className = a.kind;
       mark(one.children[0], a.kind); put(one.children[1], a.name);
       put(one.children[2], a.kind === 'working' ? ['Running', a.detail].filter(Boolean).join(', ') : a.kind === 'answer' && a.detail || WORD[a.kind]);
-      // By the rule of the page (canStop in public/draw.js): these all work or wait, so only the terminal counts.
-      one.stop.update(!!s.close, `Stop ${a.name}`);
+      one.stop.update(!!s.close && s.close.tool !== 'codex', `Stop ${a.name}`);
     });
     li.stop.update(s.stop, 'Stop the main chat');
-    li.close.update(!!s.close, 'Close session', s.close ? WHAT_CLOSES(s.close) : '');
+    li.close.update(!!s.close, 'Close session', s.close ? WHAT_CLOSES(s.close, s.source) : '');
     li.forget.hidden = !!s.close; li.forget.ariaLabel = `Hide: ${s.session}`;
     messageBtn.hidden = !s.close; messageBtn.ariaLabel = `Message: ${s.session}`;
-    if (!s.close) composer.close();
+    if (messageBtn.hidden) composer.close();
     const asked = s.close ? s.asks.filter((p) => Object.hasOwn(PROMPTS, p.kind)) : [];
     sync(prompts, asked, (p) => p.id, makePrompt, () => {});
     prompts.hidden = !asked.length;
@@ -524,4 +525,17 @@ document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || e.isComposing || typing === 0) return;
   for (const li of cards()) { li.message.close(); for (const box of li.prompts()) box.reset(); }
 });
+if (!window.__TAURI_INTERNALS__) {
+  // GTK delivers native clicks. Keep the same protection as Windows for rows that move.
+  list.addEventListener('click', e => {
+    if (e.detail && performance.now() - moved < SETTLE_MS) e.stopImmediatePropagation();
+  }, true);
+  toastBox.onmouseenter = () => open(true);
+  toastBox.onmouseleave = () => open(false);
+  document.addEventListener('mouseover', e => hover(e.target.closest('button')));
+  document.addEventListener('mouseleave', () => hover(null));
+  addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !typing) send({ do: 'dismiss' });
+  }, true);
+}
 send({ do: 'ready' });

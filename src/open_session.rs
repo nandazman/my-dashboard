@@ -5,8 +5,11 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Set by Claude Code for its own children. If the dashboard was started from a session, the new one must not inherit them.
-pub const INHERITED: [&str; 13] = [
+/// Set by Claude Code or Codex for its own children. If the dashboard was started from a session, the new one must not inherit them.
+pub const INHERITED: [&str; 16] = [
+    "CODEX_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "CODEX_TOOL_CALL_ID",
     "CLAUDECODE",
     "AI_AGENT",
     "CLAUDE_PID",
@@ -55,6 +58,14 @@ pub fn detach(mut command: Command) -> io::Result<()> {
             result => return result.map(drop),
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut child = command.process_group(0).spawn()?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    }
+    #[cfg(not(unix))]
     command.spawn().map(drop)
 }
 
