@@ -261,6 +261,38 @@ fn codex_thread(pid: u32, home: &std::path::Path) -> Option<String> {
     threads.next().is_none().then_some(id)
 }
 
+// Codex 0.180 shows prompts in the terminal only. Require the live footer, never copy prompt text.
+fn codex_wait(screen: &[String]) -> Option<&'static str> {
+    let end = screen.iter().rposition(|line| !line.trim().is_empty())? + 1;
+    let lines = &screen[..end];
+    let footer = lines[end.saturating_sub(3)..]
+        .iter()
+        .map(|line| line.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut rows = lines.iter().rev().map(|line| line.trim());
+    let confirm = "Press enter to confirm or esc to cancel";
+    if footer.trim_end_matches(" or o to open thread").ends_with(confirm)
+        && rows.clone().any(|line| line.starts_with("› "))
+        && rows
+            .clone()
+            .map(|line| line.trim_start_matches("› "))
+            .find(|line| line.starts_with("1. "))
+            .is_some_and(|line| line.starts_with("1. Yes, "))
+    {
+        return Some("Waiting for permission");
+    }
+    if (footer.contains("to submit answer") || footer.contains("to submit all"))
+        && (footer.ends_with("to interrupt")
+            || footer.ends_with("to submit answer")
+            || footer.ends_with("to submit all"))
+        && rows.any(|line| line.starts_with("Question ") && line.contains('/'))
+    {
+        return Some("Waiting for your answer");
+    }
+    None
+}
+
 pub struct Terminal {
     pub id: String,
     pub tool: Tool,
@@ -704,6 +736,14 @@ impl Terminals {
             let id = id.unwrap_or_else(|| format!("terminal-{}", terminal.id));
             rows.insert(id, terminal);
         }
+        for (id, terminal) in &rows {
+            if terminal.tool == Tool::Codex
+                && terminal.running()
+                && let Some(reason) = codex_wait(&terminal.screen())
+            {
+                asking.insert(id.clone(), reason.into());
+            }
+        }
         for s in sessions.iter_mut() {
             // opencode does not tell which of its sessions are open, so only Claude Code ones are known here.
             if let Some(open) = live.get(&s.id).filter(|_| s.source.is_none()) {
@@ -1025,6 +1065,23 @@ fn parse_resize(text: &str) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_wait_requires_a_live_prompt() {
+        let wait = |text: &str| codex_wait(&text.lines().map(String::from).collect::<Vec<_>>());
+        let approval = "  1. Yes, proceed (y)\n› 2. No, and tell Codex what to do differently (esc)\n  Press enter to confirm or esc to\n  cancel\n\n";
+        assert_eq!(wait(approval), Some("Waiting for permission"));
+        assert_eq!(wait(&format!("{approval}› Ask Codex\n? for shortcuts")), None);
+        let menu = "› 1. Model\nPress enter to confirm or esc to cancel";
+        assert_eq!(wait(&format!("{approval}{menu}")), None);
+        let question = "Question 1/2 (2 unanswered)\nWhich one?\n› 1. First\ntab to add notes | enter to submit answer\n←/→ to navigate questions | esc to interrupt";
+        assert_eq!(wait(question), Some("Waiting for your answer"));
+        assert_eq!(wait(&format!("{question}\nWorking (esc to interrupt)")), None);
+        let last = "Question 2/2 (1 unanswered)\n› Notes\nenter to submit all | esc to interrupt";
+        assert_eq!(wait(last), Some("Waiting for your answer"));
+        assert_eq!(wait("Can you confirm?\n› Ask Codex"), None);
+        assert_eq!(wait(""), None);
+    }
 
     #[test]
     fn tells_typing_from_what_a_terminal_sends_by_itself() {

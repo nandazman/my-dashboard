@@ -56,6 +56,9 @@ def request(path, cookie="", body=None, token=None):
 def activity(row):
     # Claude's "active" can also mean that its log changed in the past two minutes.
     state = row["status"]
+    # Codex can show a prompt before the terminal has a recording.
+    if state == "waiting" and row.get("source") == "codex":
+        return state
     if (row.get("terminal") or {}).get("only"):
         return "idle"
     if state == "waiting" or row.get("source"):

@@ -303,9 +303,7 @@ class Cat:
         return True
 
     def _press(self, win, event):
-        if event.button == 3:
-            self.on_hide()
-        elif event.button == 1:
+        if event.button == 1:
             self.press = (event.x_root, event.y_root, *win.get_position())
 
     def _motion(self, win, event):
@@ -324,6 +322,10 @@ class Cat:
         win.move(*self._inside(x + dx, y + dy, area))
 
     def _release(self, win, event):
+        # Wait for release so the popup cannot mistake the opening click for an outside press.
+        if event.button == 3:
+            self.on_hide()
+            return
         if event.button != 1 or not self.press:
             return
         self.press = None

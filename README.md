@@ -69,7 +69,9 @@ Steps and Timeline show sub-agents. For Codex the dashboard lists up to 128 rece
 
 **References** shows file reads and changes, images, local links, and skills identified from reads of `SKILL.md`. It scans up to 1,000 actions across recent log tails (2 MiB per thread, 16 MiB total). Token totals and context appear when Codex records usage. Expand **History** for public messages and completed tool summaries. The reader scans up to 8 MiB per page and excludes raw commands, tool output and private reasoning. Older logs can lack these events.
 
-For a linked Codex terminal, expand the cat’s session and choose **Message**. Sending requires an empty prompt and a matching visible draft after paste. Check the terminal if the message wraps or the screen changes. **Stop turn** requires a visible interrupt shortcut and an empty prompt. Handle approvals, slash commands and individual sub-agent interruptions in the terminal.
+For a linked Codex terminal, expand the cat’s session and choose **Message**. Sending requires an empty prompt and a matching visible draft after paste. Check the terminal if the message wraps or the screen changes. **Stop turn** requires a visible interrupt shortcut and an empty prompt. Use the terminal for slash commands and individual sub-agent interruptions.
+
+For Codex sessions started from the dashboard or with `dash codex`, **Active now** and the cat flag interactive approval requests and questions they recognize on the terminal screen. Open the terminal to review and respond. The dashboard never approves a request automatically.
 
 On Linux the dashboard uses `codex --no-daemon` for new sessions so it can associate the terminal with its thread. Use a CLI that supports this flag, such as 0.180.0. On Windows, and on Linux without a unique writer lock, a new terminal can appear separately from the recording. Open the recorded row for its tabs.
 
