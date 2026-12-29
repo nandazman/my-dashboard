@@ -86,13 +86,15 @@ const TermView = (() => {
   const back = button('btn icon back', '', 'session-back', () => go.back());
   back.append(icon('left'));
   set(back, { 'aria-label': 'Back to sessions' });
+  const showDetails = button('btn quiet', 'Details', 'session-details', () => go.details('steps'));
+  showDetails.title = 'Steps, timeline, canvas and references';
   const details = el('div', 'toggle');
   set(details, { role: 'group', 'aria-label': 'Session views' });
   for (const mode of RunsDraw.MODES) {
     details.append(button('', mode[0].toUpperCase() + mode.slice(1), `terminal-view-${mode}`, () => go.details(mode)));
   }
   let shut = el('div'); // Close session, made again for each terminal
-  head.append(back, names, shut);
+  head.append(back, names, showDetails, shut);
   const ask = el('p', 'ask');
   ask.setAttribute('role', 'status');
   const screen = el('div', 'screen scroll'), composer = el('div', 'composer'), note = el('p', 'note'), form = el('form', 'reply'), keys = el('div', 'keys');
@@ -324,7 +326,7 @@ const TermView = (() => {
       put(title, about.title);
       put(tag, RunsDraw.toolName(s));
       sid.update(s);
-      details.hidden = s.terminal.only;
+      showDetails.hidden = details.hidden = s.terminal.only;
       const [text, name] = STOP[s.terminal.tool] ?? [];
       stop.hidden = !text;
       if (text) { put(stop, text); set(stop, { 'aria-label': name }); }

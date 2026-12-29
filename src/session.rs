@@ -263,17 +263,8 @@ impl Session {
     /// Snapshot and subscription are taken under one lock, so no output is lost or repeated.
     pub fn attach(&self) -> Attached {
         let s = self.shared.lock().unwrap();
-        let bytes = |part: &VecDeque<u8>| {
-            let (a, b) = part.as_slices();
-            Bytes::from([a, b].concat())
-        };
         Attached {
-            replay: s
-                .replay
-                .parts
-                .iter()
-                .map(|(size, part)| (size.cols, size.rows, bytes(part)))
-                .collect(),
+            replay: s.replay.snapshot(s.screen.screen(), s.applied),
             truncated: s.replay.truncated,
             size: (s.applied.cols, s.applied.rows),
             exited: s.exited,
@@ -490,6 +481,36 @@ struct Replay {
 }
 
 impl Replay {
+    fn snapshot(&self, screen: &vt100::Screen, current: PtySize) -> Vec<(u16, u16, Bytes)> {
+        use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
+
+        let mut replay = Vec::new();
+        // A long session can lose the initial mouse setup. Without it, wheel events never reach the app.
+        if self.truncated {
+            let mode = match screen.mouse_protocol_mode() {
+                Mode::None => "",
+                Mode::Press => "\x1b[?9h",
+                Mode::PressRelease => "\x1b[?1000h",
+                Mode::ButtonMotion => "\x1b[?1002h",
+                Mode::AnyMotion => "\x1b[?1003h",
+            };
+            let encoding = match screen.mouse_protocol_encoding() {
+                Encoding::Default => "",
+                Encoding::Utf8 => "\x1b[?1005h",
+                Encoding::Sgr => "\x1b[?1006h",
+            };
+            if !mode.is_empty() {
+                let size = self.parts.front().map_or(current, |(size, _)| *size);
+                replay.push((size.cols, size.rows, Bytes::from([mode, encoding].concat())));
+            }
+        }
+        replay.extend(self.parts.iter().map(|(size, part)| {
+            let (a, b) = part.as_slices();
+            (size.cols, size.rows, Bytes::from([a, b].concat()))
+        }));
+        replay
+    }
+
     /// Appends `data`; over `limit`, drops from the front up to the next line start so that a replay
     /// does not begin inside an escape sequence or a UTF-8 character.
     fn push(&mut self, size: PtySize, data: &[u8], limit: usize) {
@@ -554,6 +575,30 @@ mod tests {
         assert!(!codex_composer(p.screen(), None));
         p.process(b"\x1b[24;1HEnter to approve\x1b[21;8H");
         assert!(!codex_composer(p.screen(), Some("draft")));
+    }
+
+    #[test]
+    fn truncated_replay_restores_mouse_reporting_on_reattach() {
+        let mut replay = Replay::default();
+        let mut live = blank(size(80, 24));
+        let setup = b"\x1b[?1002h\x1b[?1006h\n";
+        live.process(setup);
+        replay.push(size(80, 24), setup, 12);
+        assert!(replay.truncated && replay.parts.is_empty());
+        assert_eq!(replay.snapshot(live.screen(), size(80, 24)).len(), 1);
+        replay.push(size(80, 24), b"recent\n", 12);
+        let mut client = blank(size(80, 24));
+        for (_, _, data) in replay.snapshot(live.screen(), size(80, 24)) {
+            client.process(&data);
+        }
+        assert_eq!(
+            client.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::ButtonMotion
+        );
+        assert_eq!(
+            client.screen().mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
     }
 
     #[test]
