@@ -12,6 +12,21 @@ It has three parts:
 
 It runs on Windows only. The server listens on `127.0.0.1`, so only this PC can open it, not a phone or another computer. There is no ready-made download yet: you build it once, as below.
 
+## Requirements
+
+Install Git and Rust with Cargo to build the dashboard. Use the latest stable Rust toolchain.
+
+- For checkouts with **Linux** support, the browser dashboard needs Rust 1.88 or newer, a C compiler, a linker and `xdg-open`. The setup script requires more than 4 GiB of available RAM. On Arch or CachyOS, run `sudo pacman -S --needed git base-devel rust xdg-utils`.
+- **Windows x64** needs Rust 1.97 or newer (MSVC) for the desktop build, Microsoft C++ Build Tools with the Desktop development with C++ workload, and WebView2.
+
+To start agent sessions, install **at least one** of these command-line tools, put it on your PATH and sign in. Run the check for the tool you chose.
+
+| Agent | Version and requirements | Check |
+| --- | --- | --- |
+| opencode | Requires 2.x. We recommend 2.6.7 (tested) or newer within 2.x. The dashboard can still display version 1 history. | `opencode --version` |
+| Claude Code | Tested with 2.1.358 | `claude --version` |
+| Codex CLI (in checkouts with Codex support) | Tested with 0.180.0. Linux requires support for `--no-daemon`. | `codex --version` |
+
 ## Set up, step by step
 
 Type all commands in PowerShell, not in cmd. They install the app in `my-dashboard` in your user folder. If you choose another folder, change the paths.
@@ -22,10 +37,10 @@ Type all commands in PowerShell, not in cmd. They install the app in `my-dashboa
 | --- | --- | --- |
 | Windows, 64-bit (x64) | Tested on Windows 10 22H2 | |
 | Git | Any recent one | `winget install --id Git.Git` |
-| Rust | 1.88 or newer, MSVC. Tested with 1.101 | `winget install --id Rustlang.Rustup` |
+| Rust | 1.97 or newer, MSVC. Tested with 1.101 | `winget install --id Rustlang.Rustup` |
 | Microsoft C++ Build Tools | Tested with 2022 | The command below |
 | WebView2 | Any. Part of Windows 10 (1803 and later) and 11 | [Download](https://developer.microsoft.com/microsoft-edge/webview2/), only if it is missing |
-| Claude Code, opencode or both | Tested with Claude Code 2.1.358 and opencode 2.6.7. opencode 1 does not work | Step 2 |
+| Claude Code, opencode or both | See [Requirements](#requirements) | Step 2 |
 
 The C++ Build Tools, with the "Desktop development with C++" workload. This is a large download and asks for administrator rights:
 
