@@ -1,6 +1,7 @@
 //! Recent local Codex CLI and editor threads. Only public completion events can supply a reply.
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -85,8 +86,9 @@ fn read(home: &Path, id: Option<&str>, now: f64) -> rusqlite::Result<Vec<(Sessio
         };
         let fresh = now - changed < RUNNING_MS;
         let file: String = row.get(5)?;
-        let last = latest(home, &key, Path::new(&file), id.is_some()).unwrap_or_default();
-        let main_working = fresh && last.status == "running";
+        let last = latest(home, &key, Path::new(&file), fresh || id.is_some()).unwrap_or_default();
+        let waiting = last.waiting;
+        let main_working = !waiting && fresh && last.status == "running";
         let mut agents = Vec::new();
         if id.is_none() {
             for child in children(&db, &key, None) {
@@ -103,16 +105,26 @@ fn read(home: &Path, id: Option<&str>, now: f64) -> rusqlite::Result<Vec<(Sessio
             title: js::cut(&js::one_line(&title), 100),
             parent: None,
             started: Some(js::iso(created)),
-            ended: Some((!active).then(|| js::iso(changed))),
-            waiting: false,
-            waiting_for: String::new(),
+            ended: Some((!active && !waiting).then(|| js::iso(changed))),
+            waiting,
+            waiting_for: if waiting {
+                "Waiting for your answer".into()
+            } else {
+                String::new()
+            },
             plain_question: false,
             main_working,
             reading_report: false,
             agents,
             main_usage: last.usage,
             main_context: last.context,
-            status: if active { "active" } else { "idle" },
+            status: if waiting {
+                "waiting"
+            } else if active {
+                "active"
+            } else {
+                "idle"
+            },
             hidden: false,
             last_activity: js::iso(changed),
             source: Some("codex"),
@@ -340,6 +352,7 @@ fn rollout(home: &Path, id: &str, path: &Path) -> Option<PathBuf> {
 #[derive(Default)]
 struct Snapshot {
     status: &'static str,
+    waiting: bool,
     result: String,
     model: Option<String>,
     usage: Option<Usage>,
@@ -361,9 +374,72 @@ fn usage(value: &Value) -> Option<Usage> {
     (!totals.is_empty()).then_some(totals)
 }
 
+fn question_event(pending: &mut HashMap<String, bool>, event: &Value) {
+    match event["type"].as_str() {
+        Some("function_call") => {
+            let asynchronous = match event["name"].as_str() {
+                Some("request_user_input_async") => true,
+                Some("request_user_input") => false,
+                _ => return,
+            };
+            if let Some(id) = event["call_id"].as_str().filter(|s| !s.is_empty())
+                && event["status"] != "failed"
+            {
+                pending.insert(id.to_owned(), asynchronous);
+            }
+        }
+        Some("function_call_output") => {
+            let Some(id) = event["call_id"].as_str() else {
+                return;
+            };
+            let Some(&asynchronous) = pending.get(id) else {
+                return;
+            };
+            // Async acceptance confirms delivery. Only the later user message answers it.
+            if !asynchronous
+                || !event["output"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .is_some_and(|v| v["accepted"] == true)
+            {
+                pending.remove(id);
+            }
+        }
+        Some("message") if event["role"] == "user" => {
+            for part in event["content"].as_array().into_iter().flatten() {
+                if part["type"] != "input_text" {
+                    continue;
+                }
+                let Some(text) = part["text"]
+                    .as_str()
+                    .map(str::trim)
+                    .and_then(|s| s.strip_prefix("<send_user_message_question_reply>"))
+                    .and_then(|s| s.strip_suffix("</send_user_message_question_reply>"))
+                else {
+                    continue;
+                };
+                let Ok(replies) = serde_json::from_str::<Vec<Value>>(text) else {
+                    continue;
+                };
+                for reply in replies {
+                    if let Some(item) = reply["questionItemId"].as_str()
+                        && let Ok((name, id, _)) =
+                            serde_json::from_str::<(String, String, usize)>(item)
+                        && name == "request_user_input_async"
+                        && pending.get(&id) == Some(&true)
+                    {
+                        pending.remove(&id);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn latest(home: &Path, id: &str, path: &Path, detail: bool) -> Option<Snapshot> {
     let path = rollout(home, id, path)?;
-    // shortcut: a long ongoing turn can push the previous result out of the tail. Avoid rescanning giant logs on every poll.
+    // shortcut: older results and unanswered prompts can fall outside the tail. Revisit if longer turns need tracking.
     let tail = if detail { 512 * 1024 } else { 64 * 1024 };
     let mut file = File::open(path).ok()?;
     let start = file.metadata().ok()?.len().saturating_sub(tail);
@@ -379,6 +455,7 @@ fn latest(home: &Path, id: &str, path: &Path, detail: bool) -> Option<Snapshot> 
     let mut used = None;
     let mut explicit = false;
     let mut compacted = false;
+    let mut pending = HashMap::new();
     for line in lines {
         let Ok(text) = std::str::from_utf8(line) else {
             continue;
@@ -391,9 +468,12 @@ fn latest(home: &Path, id: &str, path: &Path, detail: bool) -> Option<Snapshot> 
             "turn_aborted",
             "context_compacted",
             "turn_context",
+            "thread_settings_applied",
+            "request_user_input",
         ]
         .iter()
         .any(|key| text.contains(key))
+            && (pending.is_empty() || !text.contains("function_call_output"))
         {
             continue;
         }
@@ -408,6 +488,7 @@ fn latest(home: &Path, id: &str, path: &Path, detail: bool) -> Option<Snapshot> 
             continue;
         }
         match entry["type"].as_str() {
+            Some("response_item") => question_event(&mut pending, event),
             Some("turn_context" | "token_usage_record") => {
                 if let Some(model) = event["model"].as_str() {
                     last.model = Some(js::cut(model, 100));
@@ -424,6 +505,7 @@ fn latest(home: &Path, id: &str, path: &Path, detail: bool) -> Option<Snapshot> 
             }
             Some("event_msg") => match event["type"].as_str() {
                 Some("task_complete") => {
+                    pending.clear();
                     last.status = "done";
                     if detail {
                         last.result = js::cut(
@@ -432,8 +514,15 @@ fn latest(home: &Path, id: &str, path: &Path, detail: bool) -> Option<Snapshot> 
                         );
                     }
                 }
-                Some("turn_aborted") => last.status = "stopped",
-                Some("task_started") => last.status = "running",
+                Some("turn_aborted") => {
+                    pending.clear();
+                    last.status = "stopped";
+                }
+                Some("task_started") => {
+                    pending.clear();
+                    last.status = "running";
+                }
+                Some("thread_settings_applied") => pending.clear(),
                 Some("context_compacted") => compacted = true,
                 Some("token_count") => {
                     last.status = "running";
@@ -450,6 +539,7 @@ fn latest(home: &Path, id: &str, path: &Path, detail: bool) -> Option<Snapshot> 
             _ => {}
         }
     }
+    last.waiting = !pending.is_empty();
     if used.is_some() {
         last.context = Some(Context::new(
             if compacted { None } else { used },
@@ -464,6 +554,64 @@ fn latest(home: &Path, id: &str, path: &Path, detail: bool) -> Option<Snapshot> 
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn codex_questions_wait_for_a_matching_reply_or_turn_end() {
+        use serde_json::json;
+        let id = "01000000-1111-2222-3333-444444444444";
+        let home = std::env::temp_dir().join(format!("codex-prompts-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let logs = home.join("sessions");
+        fs::create_dir(&logs).unwrap();
+        let file = logs.join(format!("rollout-{id}.jsonl"));
+        let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute("CREATE TABLE threads (id, cwd, title, created_at, updated_at, rollout_path, first_user_message, archived, source)", []).unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2, 'Thread', 10, 20, ?3, '', 0, 'vscode')",
+            params![id, home.to_str().unwrap(), file.to_str().unwrap()],
+        )
+        .unwrap();
+        drop(db);
+        let mut log = String::new();
+        let mut push = |kind: &str, payload: Value| {
+            log.push_str(&json!({"type":kind, "payload":payload}).to_string());
+            log.push('\n');
+            fs::write(&file, &log).unwrap();
+            read(&home, None, 21000.0).unwrap().pop().unwrap().0
+        };
+        let ask = json!({"type":"function_call","name":"request_user_input_async","call_id":"a"});
+        let output = |ok| json!({"type":"function_call_output","call_id":"a","output":json!({"accepted":ok}).to_string()});
+        let reply = |call: &str| {
+            let item = json!(["request_user_input_async", call, 0]).to_string();
+            let body = json!([{"questionItemId":item,"answer":"private"}]);
+            json!({"type":"message","role":"user","content":[{"type":"input_text",
+                "text":format!("<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>")}]})
+        };
+        push("event_msg", json!({"type":"task_started"}));
+        push("response_item", ask.clone());
+        push("response_item", output(true));
+        push(
+            "response_item",
+            json!({"type":"function_call_output","call_id":"other","output":"x".repeat(114 * 1024)}),
+        );
+        let session = push("event_msg", json!({"type":"token_count"}));
+        assert!(session.waiting && !session.main_working);
+        assert_eq!(session.status, "waiting");
+        assert_eq!(session.ended, Some(None));
+        assert_eq!(session.waiting_for, "Waiting for your answer");
+        assert!(push("response_item", reply("other")).waiting);
+        assert_eq!(push("response_item", reply("a")).status, "active");
+        push("response_item", ask.clone());
+        assert!(!push("response_item", output(false)).waiting);
+        for end in ["turn_aborted", "task_started", "task_complete"] {
+            assert!(push("response_item", ask.clone()).waiting);
+            assert!(!push("event_msg", json!({"type":end})).waiting);
+        }
+        let sync = json!({"type":"function_call","name":"request_user_input","call_id":"a"});
+        assert!(push("response_item", sync).waiting);
+        assert!(!push("response_item", output(true)).waiting);
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn child_brief_is_addressed_and_never_exposes_encrypted_or_inherited_content() {

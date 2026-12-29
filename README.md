@@ -73,6 +73,8 @@ For a linked Codex terminal, expand the cat’s session and choose **Message**. 
 
 For Codex sessions started from the dashboard or with `dash codex`, **Active now** and the cat flag interactive approval requests and questions they recognize on the terminal screen. Open the terminal to review and respond. The dashboard never approves a request automatically.
 
+For Codex sessions started elsewhere, the dashboard flags pending questions recorded in the session log. It checks the last 512 KiB for threads updated in the past two minutes and 64 KiB for older threads, so it can miss earlier requests. Answer in the original Codex client.
+
 On Linux the dashboard uses `codex --no-daemon` for new sessions so it can associate the terminal with its thread. Use a CLI that supports this flag, such as 0.180.0. On Windows, and on Linux without a unique writer lock, a new terminal can appear separately from the recording. Open the recorded row for its tabs.
 
 ## Set up, step by step
