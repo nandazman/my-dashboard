@@ -1,6 +1,7 @@
 //! The two pages and the API of the Sessions page.
 
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -27,6 +28,7 @@ use crate::{
     js,
     live::LiveReader,
     opencode::Opencode,
+    pick,
     refs::{self, List},
     runs::{Histories, Live, Scan, Scanner, Session},
     stop,
@@ -53,6 +55,10 @@ pub struct Sessions {
     lists: Mutex<Vec<(String, Arc<List>)>>,
     histories: Mutex<Histories>,
     hidden: Mutex<Hidden>,
+    /// Held while the folder dialog is open, so that there is only one.
+    dialog: tokio::sync::Mutex<()>,
+    /// The folders that the user picked in the dialog: the only paths that a request may name.
+    picked: Mutex<HashSet<String>>,
 }
 
 type App = Arc<Sessions>;
@@ -78,6 +84,8 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
         lists: Mutex::default(),
         histories: Mutex::default(),
         hidden: Mutex::new(Hidden::load(auth::folder().join("hidden-sessions.json"))),
+        dialog: tokio::sync::Mutex::default(),
+        picked: Mutex::default(),
     });
     let asset = |content_type: &'static str, body: &'static str| {
         get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) })
@@ -126,6 +134,7 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
         .route("/api/history", get(history))
         .route("/api/file", get(file))
         .route("/api/open-session", any(post_session))
+        .route("/api/pick-folder", any(post_pick))
         .route("/api/stop", any(post_stop))
         .route("/api/close-session", any(post_close))
         .route("/api/answer", any(post_answer))
@@ -655,6 +664,41 @@ fn started(result: Result<Arc<Terminal>, Reply>) -> Response {
     }
 }
 
+/// The answer names the folder, or null after Cancel.
+async fn post_pick(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let picked = match guarded(&app.token, method, &headers, body).await {
+        Ok(_) => pick_folder(&app).await,
+        Err(refused) => Err(refused),
+    };
+    match picked {
+        Ok(folder) => Json(json!({ "folder": folder })).into_response(),
+        Err(refused) => answer(refused),
+    }
+}
+
+async fn pick_folder(app: &App) -> Result<Option<String>, Reply> {
+    let Ok(_only) = app.dialog.try_lock() else {
+        let message = "The folder window is already open.";
+        return Err((StatusCode::CONFLICT, message.into()));
+    };
+    let picked = pick::ask().await.map_err(|e| {
+        let message = format!("Could not choose a folder: {e}");
+        (StatusCode::INTERNAL_SERVER_ERROR, message)
+    })?;
+    let Some(dir) = picked else {
+        return Ok(None);
+    };
+    let dir = files::for_session(&dir).map_err(|why| (StatusCode::CONFLICT, why.into()))?;
+    let mut known = app.picked.lock().unwrap_or_else(|e| e.into_inner());
+    known.insert(dir.clone());
+    Ok(Some(dir))
+}
+
 async fn post_folder(
     State(app): State<App>,
     method: Method,
@@ -936,14 +980,19 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
         let message = format!("The prompt is over {MAX_PROMPT} characters.");
         return fail(StatusCode::PAYLOAD_TOO_LARGE, &message);
     }
-    // The folder comes from the logs, by session id. A path in the request is never used.
-    let sessions = app.recorded_sessions(app.live.read().await).await;
-    let Some(known) = sessions.into_iter().find(|s| body["session"] == *s.id) else {
-        return fail(StatusCode::NOT_FOUND, "Unknown session.");
-    };
-    let Some(cwd) = known.cwd else {
-        let message = "The folder of that session no longer exists.";
-        return fail(StatusCode::CONFLICT, message);
+    let cwd = if let Some(dir) = body["folder"].as_str() {
+        picked_folder(app, dir)?
+    } else {
+        // The folder comes from the logs, by session id.
+        let sessions = app.recorded_sessions(app.live.read().await).await;
+        let Some(known) = sessions.into_iter().find(|s| body["session"] == *s.id) else {
+            return fail(StatusCode::NOT_FOUND, "Unknown session.");
+        };
+        let Some(cwd) = known.cwd else {
+            let message = "The folder of that session no longer exists.";
+            return fail(StatusCode::CONFLICT, message);
+        };
+        cwd
     };
     let not_started = |e: crate::Error| {
         let message = format!("Could not start {}: {e}", tool.name());
@@ -951,6 +1000,24 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
     };
     let start = Start::fresh(tool, prompt, cwd).map_err(not_started)?;
     app.terminals.start(start).await.map_err(not_started)
+}
+
+/// A path in the request only counts if the user picked it in the dialog of this server.
+fn picked_folder(app: &App, dir: &str) -> Result<String, Reply> {
+    let known = app.picked.lock().unwrap_or_else(|e| e.into_inner());
+    if !known.contains(dir) {
+        let message = "Choose that folder with “Open folder…” first.";
+        return Err((StatusCode::NOT_FOUND, message.into()));
+    }
+    // It can be gone, or a link to another place by now.
+    match files::for_session(dir) {
+        Ok(real) if real == dir => Ok(real),
+        Ok(_) => Err((
+            StatusCode::CONFLICT,
+            "That folder has moved. Choose it again.".into(),
+        )),
+        Err(why) => Err((StatusCode::CONFLICT, why.into())),
+    }
 }
 
 /// Only the id comes from the request: the program and the folder are those of the listed session.

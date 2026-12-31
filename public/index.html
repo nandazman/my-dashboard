@@ -44,6 +44,9 @@
   .dialog label { display: block; margin: 1rem 0 0.3rem; color: var(--muted); }
   .dialog select, .dialog textarea { display: block; width: 100%; padding: 0.5rem 0.65rem; border: 1px solid var(--done); border-radius: 6px; background-color: var(--surface); color: var(--text); font: inherit; }
   .dialog textarea { min-height: 9rem; resize: vertical; }
+  .pick { display: flex; gap: 0.4rem; }
+  .dialog .pick select { flex: 1; min-width: 0; }
+  .pick .btn { flex: none; height: auto; min-height: 2.15rem; }
   .dialog .error { margin-top: 0.8rem; font-weight: 600; color: var(--warn); }
   .dialog fieldset { margin: 1rem 0 0; padding: 0; border: 0; }
   .dialog legend { padding: 0; margin-bottom: 0.3rem; color: var(--muted); }
@@ -98,7 +101,10 @@
       <label><input type="radio" name="tool" value="shell" data-test-id="runs-new-session-shell">Shell</label>
     </div></fieldset>
     <label for="new-folder">Folder</label>
-    <select id="new-folder" required data-test-id="runs-new-session-folder"></select>
+    <div class="pick">
+      <select id="new-folder" required data-test-id="runs-new-session-folder"></select>
+      <button type="button" class="btn soft" id="new-pick" data-test-id="runs-new-session-open-folder">Open folder…</button>
+    </div>
     <div id="new-ask"><label for="new-prompt">What should it do?</label>
     <textarea id="new-prompt" required maxlength="12000" autocomplete="off" data-test-id="runs-new-session-prompt"></textarea></div>
     <p id="new-error" class="error" role="alert"></p>
@@ -491,12 +497,15 @@ async function closeSession(s) {
 
 /* ---------- New session ---------- */
 // Folders are sent as the id of a session that ran there; the server looks up the path itself.
+// Only a folder from its own folder window is sent as a path.
+const pickedFolders = new Set();
 function newSession(id) {
   const folders = new Map();
   // A session that only runs here is not in the logs, so the server would not know it.
   for (const s of sessions) if (s.cwd && !s.terminal?.only && (!folders.has(s.cwd) || s.id === id)) folders.set(s.cwd, s.id);
   const select = $('#new-folder');
   select.replaceChildren(new Option('Choose a folder', ''), ...[...folders].sort(([a], [b]) => a.localeCompare(b)).map(([dir, s]) => new Option(dir, s)));
+  for (const dir of pickedFolders) folderOption(dir);
   select.value = [...folders.values()].includes(id) ? id : '';
   const prompt = $('#new-prompt');
   prompt.value = id ? `Continued from: ${id}\nTopic: ` : '';
@@ -507,6 +516,35 @@ function newSession(id) {
   $('#new-dialog').showModal();
   prompt.focus();
   prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+}
+
+// The option of a folder that was picked. A listed one keeps its session.
+function folderOption(dir) {
+  const select = $('#new-folder');
+  let option = [...select.options].find((o) => o.value && o.text === dir);
+  if (!option) {
+    option = new Option(dir, dir);
+    option.dataset.picked = '';
+    select.options[0].after(option);
+  }
+  return option;
+}
+
+async function pickFolder() {
+  const button = $('#new-pick'), label = button.textContent;
+  button.disabled = true;
+  put(button, 'Folder window is open…');
+  put($('#new-error'), '');
+  try {
+    const { folder } = await post('/api/pick-folder', {});
+    if (folder) { pickedFolders.add(folder); folderOption(folder).selected = true; }
+  } catch (e) {
+    put($('#new-error'), `No folder chosen. ${e.message}`);
+  }
+  put(button, label);
+  button.disabled = false;
+  // A disabled button loses the focus.
+  if (document.activeElement === document.body || document.activeElement === $('#new-dialog')) button.focus();
 }
 
 const toolOf = () => $('#new-tool :checked').value;
@@ -549,7 +587,9 @@ async function startSession(event) {
   button.disabled = true;
   put($('#new-error'), '');
   try {
-    const { terminal } = await post('/api/open-session', { tool: toolOf(), prompt: $('#new-prompt').value, session: $('#new-folder').value });
+    const { value, dataset } = $('#new-folder').selectedOptions[0];
+    const place = 'picked' in dataset ? { folder: value } : { session: value };
+    const { terminal } = await post('/api/open-session', { tool: toolOf(), prompt: $('#new-prompt').value, ...place });
     $('#new-dialog').close();
     showStarted(terminal);
   } catch (e) {
@@ -611,6 +651,7 @@ for (const type of ['click', 'focusin']) $('#body').addEventListener(type, (e) =
 $('#new-session').onclick = () => newSession();
 $('#new-form').onsubmit = startSession;
 $('#new-tool').onchange = askPrompt;
+$('#new-pick').onclick = pickFolder;
 $('#new-cancel').onclick = () => $('#new-dialog').close();
 $('#show-hidden').onclick = () => change(() => { showHidden = !showHidden; });
 Dash.onKeys(panel, (key, e) => {

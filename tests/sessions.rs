@@ -384,6 +384,7 @@ fn gives_nothing_to_a_client_that_is_not_logged_in() {
         "/api/session?id=here",
         "/api/file?session=s&agent=a&file=0",
         "/api/open-session",
+        "/api/pick-folder",
         &server.link,
     ] {
         for cookie in &cookies {
@@ -1250,6 +1251,105 @@ fn passes_the_prompt_to_the_command_as_one_argument() {
     assert!(args[0] == "--server" && url.starts_with("http://127.0.0.1:"));
     assert_eq!(args[2], format!("--prompt={nasty}"));
     assert_eq!(start("shell", "")["args"], json!([]));
+}
+
+#[test]
+fn starts_in_a_new_folder_only_after_it_was_picked() {
+    let home = Home::new();
+    // No session is known, so the list of the page is empty.
+    let new = home.0.join("new, é & 漢");
+    fs::create_dir_all(&new).unwrap();
+    let new = new.to_str().unwrap();
+    // Stands for the folder window: prints what is in answer.txt, but not while the file "open" exists.
+    let window = "const fs = require('fs'), dir = process.argv[2]; fs.writeFileSync(dir + '/asked', ''); (function wait() { if (fs.existsSync(dir + '/open')) return setTimeout(wait, 50); const [code, text] = JSON.parse(fs.readFileSync(dir + '/answer.txt')); if (code > 1) console.error(text); else process.stdout.write(text); process.exitCode = code; })()";
+    let window = json!([node(), home.put("window.js", window), home.path()]).to_string();
+    let (echo, out) = (home.put("echo.js", ECHO), home.0.join("out.json"));
+    let command = json!([node(), echo, out]).to_string();
+    let server = Server::start(
+        &home,
+        &[("PICK_FOLDER_CMD", &window), ("OPEN_SESSION_CMD", &command)],
+    );
+    let token = server.token();
+    let (url, asked) = ("/api/pick-folder", home.0.join("asked"));
+
+    assert_eq!(server.send("GET", url, &[], "").status, 405);
+    for (status, header) in [
+        (401, ("cookie", "")),
+        (403, ("x-open-token", "")),
+        (403, ("origin", "http://evil.example")),
+        (403, ("host", "evil.example")),
+        (415, ("content-type", "text/plain")),
+    ] {
+        let reply = server.post(&token, url, &[header], "{}");
+        assert_eq!(reply.status, status, "{header:?}");
+    }
+    assert!(!asked.exists(), "no window without the checks");
+
+    let pick = |code: u8, text: &str| {
+        home.put("answer.txt", json!([code, text]).to_string());
+        // A path in the request changes nothing.
+        let body = json!({ "folder": home.path() }).to_string();
+        let reply = server.post(&token, url, &[], &body);
+        (
+            reply.status,
+            serde_json::from_str::<Value>(&reply.text).unwrap(),
+        )
+    };
+    let start = |dir: &str| {
+        let body = json!({ "prompt": "hi", "folder": dir }).to_string();
+        server.post(&token, "/api/open-session", &[], &body).status
+    };
+    assert_eq!(start(new), 404, "not picked yet");
+    assert_eq!(pick(0, ""), (200, json!({ "folder": null })));
+    assert_eq!(pick(1, ""), (200, json!({ "folder": null })));
+    let (status, failed) = pick(2, "it broke");
+    assert_eq!(status, 500);
+    assert!(failed["message"].as_str().unwrap().contains("it broke"));
+    let file = home.put("file.txt", "x");
+    let parent = home.0.parent().unwrap().to_str().unwrap();
+    for refused in [
+        home.path(), // the user profile of this server
+        parent,
+        "C:\\",
+        &file,
+        r"\\server.invalid\share",
+        "relative",
+    ] {
+        let (status, body) = pick(0, refused);
+        assert_eq!(status, 409, "{refused} {body}");
+        assert_eq!(start(refused), 404, "{refused}");
+    }
+    assert_eq!(start(new), 404, "still not picked");
+    assert!(!out.exists());
+
+    // One window at a time, and the other requests go on.
+    home.put("open", "");
+    fs::remove_file(&asked).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| pick(0, new));
+        for _ in 0..100 {
+            if asked.exists() {
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        assert!(asked.exists());
+        assert_eq!(server.post(&token, url, &[], "{}").status, 409);
+        assert_eq!(server.get("/api/runs").status, 200);
+        fs::remove_file(home.0.join("open")).unwrap();
+        assert_eq!(first.join().unwrap(), (200, json!({ "folder": new })));
+    });
+
+    assert_eq!(start(&format!("{new}\\..")), 404, "only what was picked");
+    assert_eq!(start(new), 200);
+    assert_eq!(wait_for(&out).unwrap()["cwd"], new);
+
+    let soon = home.0.join("soon");
+    fs::create_dir_all(&soon).unwrap();
+    let soon = soon.to_str().unwrap();
+    assert_eq!(pick(0, soon).0, 200);
+    fs::remove_dir(soon).unwrap();
+    assert_eq!(start(soon), 409, "gone by now");
 }
 
 #[test]

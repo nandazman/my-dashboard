@@ -173,7 +173,7 @@ After that you can start sessions in the dashboard:
 
 1. Click "New session", or press `N`.
 2. Choose Claude, Codex, opencode or Shell.
-3. Choose a folder. The list has the folders of the sessions that the dashboard knows, so it is empty until a first session has run. To add a folder, start a session in it as above.
+3. Choose a folder. The list has the folders of the sessions that the dashboard knows. For any other folder click "Open folder…", which opens the folder window of your desktop. A whole drive, or a folder that holds your user profile, is refused. On Linux this needs `zenity` or `kdialog`.
 4. Type what it should do and click "Start".
 
 To always connect your sessions, let `claude` and `opencode` start through `dash`. Open your PowerShell profile:
@@ -284,7 +284,7 @@ Claude Code, Codex, opencode and their session history stay.
 | "refused the login. Is it another program?" | Something else uses port 4890. Use another port, see below |
 | A browser says "This browser is not logged in" | Make a new link with `--link`. A link from before the server started does not work |
 | "claude was not found on the PATH", or the same for opencode | See step 2: it must be an `.exe`. Then stop the server and start the app again, so that they see the new PATH |
-| The folder list of "New session" is empty | Start a first session with `dash`, see step 6 |
+| The folder list of "New session" is empty | Click "Open folder…" and choose one |
 | No terminal starts, and the message names `conpty.dll` or `OpenConsole.exe` | Both must be beside `agent-dashboard-rs.exe`, unchanged. Run `cargo clean`, then step 4 again |
 | `dash` says "no dashboard answers on port 4890" | The server does not run. The program then runs without the dashboard. Start the app first |
 | A session cannot be stopped or replied to | It was started outside the dashboard. Start it with `dash` next time |
@@ -324,7 +324,7 @@ The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConso
 
 ## Sessions in the app
 
-- "New session" starts Claude, Codex, opencode or a shell (`$SHELL` on Linux, PowerShell on Windows). The page names one of these four and a recorded session, whose folder is used. It cannot send a command line.
+- "New session" starts Claude, Codex, opencode or a shell (`$SHELL` on Linux, PowerShell on Windows). The page names one of these four, and a recorded session, whose folder is used, or a folder that you picked in the folder window ("Open folder…") since the server started. The server opens that window itself and refuses every other path. The page cannot send a command line.
 - At most 16 run at once. One that ended stays for 10 minutes. Stopping the server ends all of them.
 - A terminal has one size: that of the client that typed or changed its own size last. While `dash` shows it, it keeps the size of that terminal, and pages shrink their text to fit.
 - You type in the terminal itself. In a narrow window there is a reply box: Enter sends, Shift+Enter starts a new line. F6 leaves the terminal.

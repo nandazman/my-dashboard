@@ -22,6 +22,7 @@ mod models;
 mod open_session;
 mod opencode;
 mod opencode_events;
+mod pick;
 mod refs;
 mod runs;
 mod session;
@@ -63,6 +64,12 @@ fn main() -> Result<(), Error> {
             println!("{}", Access::load(port()?)?.link()?);
             Ok(())
         }
+        // The server starts itself like this, see pick.rs. Code 1 would mean Cancel.
+        #[cfg(windows)]
+        [pick::FLAG] => pick::show().inspect_err(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }),
         _ => Err("usage: agent-dashboard-rs [--link]".into()),
     }
 }
