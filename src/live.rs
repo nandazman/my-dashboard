@@ -62,7 +62,8 @@ impl LiveReader {
         live
     }
 
-    async fn run(&self) -> Option<Live> {
+    /// None when the command fails.
+    pub async fn run(&self) -> Option<Live> {
         let mut command = Command::new(skills::program(&self.command[0]).ok()?);
         command
             .args(&self.command[1..])

@@ -1,4 +1,4 @@
-// What both pages share: colours, the left sidebar, the side panel, the canvas and the toast.
+// What the pages share: colours, the left sidebar, the side panel, the canvas and the toast.
 // Each page loads this first thing in <body>, so the sidebar is drawn before the page.
 const Dash = (() => {
   document.head.append(Object.assign(document.createElement('style'), { textContent: `
@@ -89,6 +89,16 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
 .subs .slot { margin-top: 0.1rem; color: var(--wait-edge); } .subs .working .slot { color: var(--accent); }
 .subs .d { grid-column: 2; color: var(--muted); font-size: 0.86rem; } .subs :is(.permission, .answer) .d, .item:is(.permission, .answer) ~ .subs .d { color: var(--text); }
 .live .none { padding: 0.3rem 1rem; color: var(--muted); font-size: 0.93rem; }
+
+/* This computer, next to the heading of each page. */
+.host { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; max-width: 100%; padding: 0.2rem 0.7rem; border: 1px solid var(--line); border-radius: 99px; background: var(--surface); font-family: var(--mono); font-size: 0.86rem; overflow-wrap: anywhere; }
+.flag { padding: 0 0.5rem; border-radius: 99px; background: var(--wait); color: var(--on-wait); font: 600 0.86rem system-ui, sans-serif; }
+/* In the tab bar, only while a terminal hides the heading. */
+.strip > .host { flex: none; flex-wrap: nowrap; align-self: center; max-width: 40%; margin-left: auto; }
+.strip > .host > :first-child { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.strip > .host > .flag { flex: none; }
+.strip > .host + .back { margin-left: 0.5rem; }
+body:not(.split) .strip > .host { display: none; }
 
 .toggle { display: flex; padding: 2px; border-radius: 7px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
 .toggle button { height: 1.8rem; padding: 0 0.8rem; border-radius: 5px; color: var(--muted); }
@@ -267,7 +277,7 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
   <header class="top">
     <div class="brand">Agent Dashboard</div>
     ${home ? `<button type="button" ${fresh}>New session<kbd aria-hidden="true">N</kbd></button>` : `<a href="/#new" ${fresh}>New session<kbd aria-hidden="true">N</kbd></a>`}
-    <nav aria-label="Pages"><ul>${tab('/', 'Sessions', 'runs-overview')}${tab('/skills', 'Skills', 'runs-skills')}</ul></nav>
+    <nav aria-label="Pages"><ul>${tab('/', 'Sessions', 'runs-overview')}${tab('/skills', 'Skills', 'runs-skills')}${tab('/tailscale', 'Tailscale', 'runs-tailscale')}</ul></nav>
     <details class="live" data-test-id="sidebar-live">
       <summary data-test-id="sidebar-live-toggle"><span>Active now</span><span class="badge num" hidden></span></summary>
       <ul class="scroll" aria-label="Active sessions" data-test-id="sidebar-live-list" hidden></ul>
@@ -632,7 +642,7 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
     };
   }
 
-  // The keys both pages treat alike. handle(key, event) returns false for a key it does not use.
+  // The keys the pages treat alike. handle(key, event) returns false for a key it does not use.
   function onKeys(panel, handle) {
     document.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey || $('dialog[open]:not(#view)')) return;
@@ -651,7 +661,7 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
     if (to && !to.closest('.stage')) to.scrollIntoView({ block: 'nearest' });
   }
 
-  // On /skills nothing else reads the sessions, so the list is kept here.
+  // On the other pages nothing else reads the sessions, so the list is kept here.
   if (!home) {
     let timer = 0;
     const poll = async () => {

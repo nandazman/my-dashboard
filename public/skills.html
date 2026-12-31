@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Skills · Agent Dashboard</title>
+<title>{{HOST}} · Skills · Agent Dashboard</title>
 <style>
   /* Colours, sidebar, side panel and canvas are in nav.js. */
   #sub { grid-area: 1 / 2; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.75rem 1.25rem; }
@@ -30,7 +30,7 @@
 <body>
 <script nonce="{{NONCE}}" src="/nav.js"></script>
 <div id="sub" role="search">
-  <h1 class="sr">Skills</h1>
+  <h1 class="sr">Skills</h1>{{HOST_BADGE}}
   <input id="find" type="search" autocomplete="off" spellcheck="false" aria-label="Search skills" placeholder="Search skills…" data-test-id="skills-search">
   <select id="area" aria-label="Area (guessed)" data-test-id="skills-area"><option value="">All areas</option><option value="FE">Front end</option><option>Mobile</option><option value="BE">Back end</option><option>Infra</option><option>General</option></select>
   <button type="button" class="btn quiet" id="unused" data-test-id="skills-show-unused" hidden></button>

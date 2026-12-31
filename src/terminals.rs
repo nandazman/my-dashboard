@@ -4,7 +4,8 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    io,
+    fs, io,
+    path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -23,7 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, broadcast::error::RecvError, watch},
@@ -35,10 +36,11 @@ use crate::{
     Error,
     asks::{self, Asks, Refused},
     auth::{Access, Device, same},
-    js, open_session,
+    js, layout, open_session,
     opencode_events::{self, Heard},
     runs::{self, Live},
     session::{Attached, Event, Session, Spec},
+    tailscale::Visit,
 };
 
 const MAX_RUNNING: usize = 16;
@@ -56,9 +58,13 @@ const PING_EVERY: Duration = Duration::from_secs(15);
 /// Nobody can type for so long at most.
 const ALONE_TIME: Duration = Duration::from_secs(8);
 const FIRST_SIZE: (u16, u16) = (80, 24);
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+/// When the computer stops, the programs can end just before the server. Those come back too.
+const ENDED_BEFORE_MS: f64 = 3000.0;
 
 /// The only programs that can be started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Tool {
     Claude,
     Codex,
@@ -219,6 +225,17 @@ impl Start {
             secret,
         })
     }
+}
+
+/// What a file keeps of a running terminal, to open it again after a restart of the server.
+/// Not its environment, arguments or prompt: they can hold secrets.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    pub id: String,
+    pub tool: Tool,
+    pub cwd: String,
+    /// The id in the logs, if there is one yet.
+    pub session: Option<String>,
 }
 
 struct Started {
@@ -597,6 +614,8 @@ pub struct Terminals {
     access: Arc<Access>,
     /// A place for each prompt that is held.
     pub holding: Semaphore,
+    /// See `Saved`. One for each port, as two servers must not open the same sessions.
+    file: PathBuf,
 }
 
 impl Terminals {
@@ -608,6 +627,39 @@ impl Terminals {
             origin: format!("http://127.0.0.1:{port}"),
             access,
             holding: Semaphore::new(MAX_HELD),
+            file: crate::auth::folder().join(format!("terminals-{port}.json")),
+        }
+    }
+
+    /// What ran when the last server on this port ended. Empty if there is no file, or not a right one.
+    pub fn saved(&self) -> Vec<Saved> {
+        let text = fs::read(&self.file).unwrap_or_default();
+        serde_json::from_slice(&text).unwrap_or_default()
+    }
+
+    /// Keeps the file up to date, as the server can be killed at any moment. Drop this before `close`.
+    pub async fn keep_saved(&self) {
+        let mut last = self.saved();
+        let mut tick = interval(SAVE_EVERY);
+        loop {
+            tick.tick().await;
+            let now = js::now();
+            let runs = |t: &Arc<Terminal>| match t.session.state() {
+                _ if t.closed.load(Ordering::Relaxed) => false,
+                (Some(_), ended) => now - ended < ENDED_BEFORE_MS,
+                _ => true,
+            };
+            let next = self.all().into_iter().filter(runs).map(|t| Saved {
+                id: t.id.clone(),
+                tool: t.tool,
+                cwd: t.cwd.clone(),
+                session: t.recorded(),
+            });
+            let next: Vec<_> = next.collect();
+            // If it cannot be written, the next tick tries again.
+            if next != last && layout::write(&self.file, &next).is_ok() {
+                last = next;
+            }
         }
     }
 
@@ -650,6 +702,11 @@ impl Terminals {
     }
 
     pub async fn start(&self, start: Start) -> Result<Arc<Terminal>, Error> {
+        self.start_as(crate::new_token()?[..32].into(), start).await
+    }
+
+    /// With the id that it had before a restart, so that it keeps its pane.
+    pub async fn start_as(&self, id: String, start: Start) -> Result<Arc<Terminal>, Error> {
         let _one = self.starting.lock().await;
         self.room()?;
         let origin = self.origin.clone();
@@ -661,7 +718,7 @@ impl Terminals {
             } = start.spec(&origin)?;
             let opened = if start.env.is_some() { "dash" } else { "app" };
             let terminal = Terminal {
-                id: crate::new_token()?[..32].into(),
+                id,
                 tool: start.tool,
                 started: js::now(),
                 session: Session::spawn(spec)?,
@@ -835,6 +892,7 @@ async fn page_socket(
     State(app): State<Arc<Terminals>>,
     Query(query): Query<HashMap<String, String>>,
     device: Option<Extension<Device>>,
+    visit: Option<Extension<Visit>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -856,6 +914,7 @@ async fn page_socket(
         .max_message_size(MAX_MESSAGE)
         .protocols(["terminal"])
         .on_upgrade(move |socket| async move {
+            let _open = visit.map(|Extension(visit)| visit.terminal());
             let served = serve_client(terminal, socket, place, None, false);
             match device {
                 None => served.await,

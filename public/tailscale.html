@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en" data-os="{{OS}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="open-token" content="{{OPEN_TOKEN}}">
+<title>{{HOST}} · Tailscale · Agent Dashboard</title>
+<style>
+  /* Colours, sidebar and the badge of this computer are in nav.js. */
+  #sub { grid-area: 1 / 2; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.75rem 1.25rem; }
+  #sub h1 { font-size: 1.14rem; font-weight: 600; margin-right: 0.3rem; }
+  .col { max-width: 46rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+  .col h2 { padding: 0 0 0.35rem; font-size: 1rem; font-weight: 400; color: var(--muted); }
+  .card { border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
+  .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; padding: 0.7rem 0.9rem; }
+  .card > :not([hidden]) ~ .row, .row + .row, .check + .check { border-top: 1px solid var(--line); }
+  .row > div:first-child { flex: 1 1 14rem; min-width: 0; }
+  .row p { color: var(--muted); font-size: 0.93rem; overflow-wrap: anywhere; }
+  .row p.title { color: var(--text); font-size: 1rem; font-weight: 600; }
+  .state::before { content: ""; display: inline-block; width: 0.6rem; height: 0.6rem; margin-right: 0.45rem; border-radius: 50%; background: var(--done); }
+  .state.ok::before { background: var(--accent); }
+  .row .flag { margin-left: 0.3rem; }
+  code { display: inline-block; max-width: 100%; padding: 0.1rem 0.4rem; border-radius: 5px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); font-family: var(--mono); font-size: 0.93rem; overflow-wrap: anywhere; color: var(--text); }
+  .alert { background: var(--wait-tint); }
+  .alert p { color: var(--text); }
+  .check { display: grid; grid-template-columns: 1.2rem minmax(0, 1fr); gap: 0.55rem; padding: 0.55rem 0.9rem; }
+  .check b { font-weight: 600; color: var(--accent); }
+  .check.no b { color: var(--wait-edge); }
+  .check p { color: var(--muted); font-size: 0.86rem; overflow-wrap: anywhere; }
+  .danger { color: var(--danger); box-shadow: inset 0 0 0 1px var(--line); }
+  #copy-link { margin-top: 0.5rem; }
+  #qr { display: block; width: min(16rem, 100%); margin-top: 0.6rem; padding: 1rem; border-radius: 9px; background: #fff; }
+  #ask { margin: auto; width: min(26rem, calc(100vw - 2rem)); padding: 1.2rem; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); color: var(--text); box-shadow: 0 24px 64px #0004; }
+  #ask::backdrop { background: #0006; }
+  #ask h2 { margin-bottom: 0.4rem; font-size: 1.14rem; font-weight: 600; }
+  #ask div { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1.2rem; }
+  @media (max-width: 760px) { #sub { grid-area: 2 / 1; padding: 0.75rem 1rem 0; } }
+</style>
+</head>
+<body>
+<script nonce="{{NONCE}}" src="/nav.js"></script>
+<div id="sub">
+  <h1>Tailscale</h1>{{HOST_BADGE}}
+  <p class="empty" id="status" role="status">Loading…</p>
+</div>
+<main id="body" class="page scroll" tabindex="-1">
+<div class="col" id="all" hidden>
+  <section aria-labelledby="h-serve">
+    <h2 id="h-serve">Serve</h2>
+    <div class="card">
+      <div class="row">
+        <div><p class="title state" id="serve-state" role="status"></p><p id="serve-note"></p></div>
+        <button type="button" class="btn" id="serve" data-test-id="tailscale-serve-toggle"></button>
+      </div>
+      <div class="row alert" id="refused" role="alert" hidden>
+        <div><p class="title"></p><p></p><p><code translate="no"></code></p></div>
+        <button type="button" class="btn soft" id="copy-command" data-test-id="tailscale-copy-command">Copy command</button>
+      </div>
+      <div class="row" id="address">
+        <div><p>Dashboard address</p><p><code translate="no"></code></p><p id="address-note">Does not open while serve is off.</p></div>
+        <button type="button" class="btn soft" id="copy-address" data-test-id="tailscale-copy-address">Copy address</button>
+      </div>
+    </div>
+  </section>
+  <section aria-labelledby="h-setup">
+    <h2 id="h-setup">Setup</h2>
+    <ul class="card" id="checks"></ul>
+  </section>
+  <section aria-labelledby="h-now">
+    <h2 id="h-now">Connected now</h2>
+    <ul class="card" id="connected"></ul>
+    <p class="card row empty" id="alone"></p>
+  </section>
+  <section aria-labelledby="h-logins">
+    <h2 id="h-logins" tabindex="-1">Logged-in devices</h2>
+    <div class="card">
+      <ul id="devices"></ul>
+      <div class="row" id="no-device"><div><p>No device is logged in.</p></div></div>
+      <div class="row" id="add">
+        <div><p class="title">Add a device</p><p>The link works once, for 10 minutes. This button shows only on the host computer.</p><p id="link" role="status"></p><button type="button" class="btn soft" id="copy-link" data-test-id="tailscale-copy-login-link" hidden>Copy link</button><img id="qr" alt="QR code of the new login link. Scan it with your phone." hidden></div>
+        <button type="button" class="btn main" id="new-link" data-test-id="tailscale-new-login-link">New login link</button>
+      </div>
+      <div class="row" id="add-there"><div><p>To add a device, make a login link on the host computer.</p></div></div>
+    </div>
+  </section>
+</div>
+</main>
+<dialog id="ask" aria-labelledby="ask-title" aria-describedby="ask-text" data-test-id="tailscale-confirm-dialog">
+  <h2 id="ask-title"></h2>
+  <p id="ask-text"></p>
+  <div>
+    <button type="button" class="btn soft" id="ask-no" data-test-id="tailscale-confirm-cancel" autofocus>Cancel</button>
+    <button type="button" class="btn danger" id="ask-yes"></button>
+  </div>
+</dialog>
+<script nonce="{{NONCE}}">
+const { $, el, put, sync, count, toast } = Dash;
+const TOKEN = $('meta[name="open-token"]').content;
+const POLL_MS = 5000;
+const OS = { windows: 'Windows', linux: 'Linux', android: 'Android' }; // the others come as they are written
+let now = null, refused = null, busy = null, asked = 0, timer = 0;
+
+const agoOf = (ms) => (ms < 60000 ? 'now' : `${Math.floor(ms / 60000)} min ago`);
+const madeOf = (at) => new Date(at).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+// ponytail: an iPad calls itself a Mac.
+function browserOf(about) {
+  const first = (list) => list.find(([, sign]) => sign.test(about))?.[0];
+  const name = first([['Edge', /Edg/], ['Opera', /OPR/], ['Samsung Internet', /SamsungBrowser/], ['Firefox', /Firefox|FxiOS/], ['Chrome', /Chrome|CriOS/], ['Safari', /Safari/]]);
+  const os = first([['iPhone', /iPhone/], ['iPad', /iPad/], ['Android', /Android/], ['Windows', /Windows/], ['Mac', /Mac OS/], ['ChromeOS', /CrOS/], ['Linux', /Linux/]]);
+  return `${name || 'Unknown browser'}${os ? ` on ${os}` : ''}`;
+}
+
+function checks() {
+  const { host, user, serve, settingHost, problem, port } = now;
+  return [
+    [!problem, 'Tailscale is running', problem || (user ? `Signed in as ${user}` : 'Signed in')],
+    [serve.on, 'Serve is on', serve.on ? `Port ${port}` : problem ? 'Tailscale must run first.' : serve.blocked ? 'Port 443 is in use, see above.' : 'Use the button above.'],
+    [!!settingHost, 'Remote settings are set', settingHost ? 'AGENT_DASHBOARD_REMOTE_HOST and AGENT_DASHBOARD_REMOTE_USER' : 'Set AGENT_DASHBOARD_REMOTE_HOST (a name that ends in .ts.net) and AGENT_DASHBOARD_REMOTE_USER (your Tailscale login), then restart the server.'],
+    [!!host && host === settingHost, 'Host name matches this computer', !host ? 'Not known until Tailscale runs.' : host === settingHost ? host : settingHost ? `The setting is ${settingHost}, but this computer is ${host}.` : `This computer is ${host}.`],
+  ];
+}
+
+// Escape and Cancel both answer no.
+function ask(title, text, action) {
+  const dialog = $('#ask'), yes = $('#ask-yes');
+  put($('#ask-title'), title);
+  put($('#ask-text'), text);
+  put(yes, action);
+  yes.dataset.testId = `tailscale-confirm-${action.toLowerCase().replaceAll(' ', '-')}`;
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise((done) => dialog.addEventListener('close', () => done(dialog.returnValue === 'yes'), { once: true }));
+}
+$('#ask-no').onclick = () => $('#ask').close();
+$('#ask-yes').onclick = () => $('#ask').close('yes');
+
+const flag = () => el('span', 'flag', 'this device');
+function render() {
+  const { remote, serve, problem, host, connected, devices } = now, off = !serve.on;
+  $('#all').hidden = false;
+  put($('#serve-state'), serve.on ? 'Serve is on' : problem ? 'Serve is not available' : 'Serve is off');
+  $('#serve-state').classList.toggle('ok', serve.on);
+  put($('#serve-note'), remote ? 'You are connected through it. Turn it off on the host computer, so you do not lock yourself out.'
+    : problem || serve.blocked
+    || (serve.on ? 'Devices in your tailnet can open the address below. It stays on after a restart.' : 'Only this computer can open the dashboard. The dashboard does not turn serve on by itself.'));
+  const button = $('#serve');
+  put(button, busy || (serve.on ? 'Turn off' : refused ? 'Try again' : 'Turn on'));
+  button.className = `btn ${serve.on ? 'danger' : 'main'}`;
+  button.disabled = !!(remote || problem || serve.blocked || busy);
+
+  const alert = $('#refused'), [title, text, line] = alert.firstElementChild.children;
+  alert.hidden = !refused;
+  if (refused) {
+    put(title, refused.title);
+    put(text, refused.text);
+    put(line.firstChild, refused.command || '');
+    line.hidden = $('#copy-command').hidden = !refused.command;
+  }
+  $('#address').hidden = !host;
+  put($('#address code'), host ? `https://${host}` : '');
+  $('#address-note').hidden = serve.on;
+
+  sync($('#checks'), checks(), (check, i) => i, () => {
+    const li = el('li', 'check'), sign = el('b'), box = el('div'), name = el('span');
+    sign.setAttribute('aria-hidden', 'true');
+    box.append(el('span', 'sr'), name, el('p'));
+    li.append(sign, box);
+    return li;
+  }, (li, [ok, name, note]) => {
+    const [sign, box] = li.children;
+    li.className = `check${ok ? '' : ' no'}`;
+    put(sign, ok ? '✓' : '✗');
+    put(box.children[0], ok ? 'Done: ' : 'Not done: ');
+    put(box.children[1], name);
+    put(box.children[2], note);
+  });
+
+  $('#connected').hidden = !connected.length;
+  $('#alone').hidden = !!connected.length;
+  put($('#alone'), off ? 'No device can connect while serve is off.' : 'No other device is connected.');
+  sync($('#connected'), connected, (one) => `${one.name}${one.here ? ' here' : ''}`, (one) => {
+    const li = el('li', 'row'), box = el('div'), title = el('p', 'title state ok');
+    title.append(el('span', '', `${one.name}${one.os ? ` · ${OS[one.os] || one.os}` : ''}`), ...(one.here ? [flag()] : []));
+    box.append(title, el('p'));
+    li.append(box);
+    return li;
+  }, (li, one) => put(li.firstChild.lastChild, `${one.terminals ? count(one.terminals, 'open terminal') : 'No open terminal'} · last activity ${agoOf(one.agoMs)}`));
+
+  const used = {};
+  sync($('#devices'), devices, (device) => device.id, (device) => {
+    const li = el('li', 'row'), box = el('div'), title = el('p', 'title'), name = browserOf(device.about), revoke = el('button', 'btn danger', 'Revoke');
+    title.append(el('span', '', name), ...(device.here ? [flag()] : []));
+    title.title = device.about;
+    box.append(title, el('p', '', `Logged in ${madeOf(device.made)}`));
+    revoke.type = 'button';
+    revoke.setAttribute('aria-label', `Revoke ${name}, logged in ${madeOf(device.made)}`);
+    revoke.onclick = () => revokeDevice(revoke, device, name);
+    li.append(box, revoke);
+    return li;
+  }, (li, device) => {
+    // The second one of the same kind ends in -2.
+    const slug = browserOf(device.about).toLowerCase().replace(/ on |[^a-z]+/g, '-'), n = used[slug] = (used[slug] || 0) + 1;
+    li.lastChild.dataset.testId = `tailscale-revoke-${slug}${n > 1 ? `-${n}` : ''}`;
+  });
+  $('#devices').hidden = !devices.length;
+  $('#no-device').hidden = !!devices.length;
+  $('#add').hidden = remote;
+  $('#add-there').hidden = !remote;
+}
+
+async function load() {
+  clearTimeout(timer);
+  if (document.hidden) return;
+  const mine = ++asked;
+  let next = null, failed = '';
+  try {
+    const res = await fetch('/api/tailscale');
+    // Revoked.
+    if (res.status === 401) return location.reload();
+    next = await res.json();
+    if (!res.ok) throw new Error(next.message || res.status);
+  } catch (e) {
+    failed = `Could not load the status: ${e.message}. Trying again…`;
+  }
+  // A later one is on its way.
+  if (mine !== asked) return;
+  put($('#status'), failed);
+  if (!failed) {
+    now = next;
+    if (now.serve.on === refused?.on) refused = null;
+    render();
+  }
+  timer = setTimeout(load, POLL_MS);
+}
+
+async function post(path, body) {
+  try {
+    const res = await fetch(`/api/tailscale/${path}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-open-token': TOKEN }, body: JSON.stringify(body) });
+    return { ok: res.ok, status: res.status, ...await res.json().catch(() => ({ message: `The server answered ${res.status}.` })) };
+  } catch {
+    return { ok: false, message: 'The server does not answer.' };
+  }
+}
+
+$('#serve').onclick = async () => {
+  const on = !now.serve.on, word = on ? 'on' : 'off';
+  if (!on && !await ask('Turn serve off?', 'Other devices can no longer open the dashboard until you turn serve on again.', 'Turn off')) return;
+  busy = on ? 'Turning on…' : 'Turning off…';
+  refused = null;
+  render();
+  const res = await post('serve', { on });
+  busy = null;
+  if (!res.ok) {
+    const admin = document.documentElement.dataset.os === 'windows' ? 'a terminal that runs as administrator' : 'a terminal';
+    refused = res.command
+      ? { on, title: 'Permission refused', text: `Tailscale would not let the dashboard turn serve ${word}. Run this once in ${admin} on this computer:`, command: res.command }
+      : { on, title: `Could not turn serve ${word}`, text: res.message };
+  }
+  render();
+  await load();
+  // A disabled button loses the focus.
+  if (document.activeElement === document.body) $('#serve').focus({ preventScroll: true });
+};
+
+async function revokeDevice(button, device, name) {
+  if (!await (device.here
+    ? ask('Revoke this device?', `You are using it now. ${name} is logged out at once, and you need a new login link from the host computer to get back in.`, 'Revoke this device')
+    : ask(`Revoke ${name}?`, 'It is logged out at once. It needs a new login link to get back in.', 'Revoke'))) return;
+  button.disabled = true;
+  const res = await post('revoke', { device: device.id });
+  // The login page.
+  if (device.here && (res.ok || res.status === 401)) return location.reload();
+  toast(res.ok ? `Revoked ${name}.` : res.message);
+  button.disabled = false;
+  await load();
+  if (document.activeElement === document.body) $('#h-logins').focus({ preventScroll: true });
+}
+
+// The link and its QR code live only in this page.
+function showLogin(link, qr) {
+  $('#copy-link').hidden = !link;
+  $('#qr').hidden = !qr;
+  if (qr) $('#qr').src = `data:image/svg+xml,${encodeURIComponent(qr)}`;
+  else $('#qr').removeAttribute('src');
+}
+
+$('#new-link').onclick = async () => {
+  $('#link').replaceChildren();
+  showLogin();
+  const res = await post('link', {}), link = el('code', '', res.link || '');
+  link.translate = false;
+  $('#link').replaceChildren(res.link ? link : res.message);
+  showLogin(res.link, res.link && res.qr);
+};
+
+for (const [button, source] of [['#copy-command', '#refused code'], ['#copy-address', '#address code'], ['#copy-link', '#link code']]) {
+  const label = $(button).textContent;
+  let back = 0;
+  $(button).onclick = async () => {
+    try { await navigator.clipboard.writeText($(source).textContent); put($(button), 'Copied'); } catch { put($(button), 'Copy failed'); }
+    clearTimeout(back);
+    back = setTimeout(() => put($(button), label), 1500);
+  };
+}
+
+Dash.onKeys({ dialog: { open: false } }, (key) => {
+  if (key !== 'n') return false;
+  location.href = '/#new';
+});
+document.addEventListener('visibilitychange', load);
+load();
+</script>
+</body>
+</html>
