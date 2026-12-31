@@ -63,8 +63,7 @@ pub(crate) fn is_local(file: &str) -> bool {
 }
 
 /// The path without the `\\?\` that Windows puts before it.
-#[cfg(windows)]
-fn plain(path: &Path) -> String {
+pub(crate) fn plain(path: &Path) -> String {
     let path = path.to_string_lossy();
     match path.strip_prefix(r"\\?\UNC\") {
         Some(share) => format!(r"\\{share}"),

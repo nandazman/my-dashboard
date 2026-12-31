@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 
 use crate::{
-    history, js,
+    files, history, js,
     meter::{Context, Usage},
     runs::{self, Agent, Chat, MAX_REQUEST, RECENT_MS, RUNNING_MS, Session},
 };
@@ -60,6 +60,11 @@ fn index(home: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+// Codex on Windows stores paths with `\\?\` before them.
+fn path_column(row: &rusqlite::Row, i: usize) -> rusqlite::Result<String> {
+    Ok(files::plain(row.get::<_, String>(i)?.as_ref()))
+}
+
 fn read(home: &Path, id: Option<&str>, now: f64) -> rusqlite::Result<Vec<(Session, Chat)>> {
     let db = index(home)?;
     let mut query = db.prepare(
@@ -76,7 +81,7 @@ fn read(home: &Path, id: Option<&str>, now: f64) -> rusqlite::Result<Vec<(Sessio
         if !valid_id(&key) {
             continue;
         }
-        let path: String = row.get(1)?;
+        let path = path_column(row, 1)?;
         let title: String = row.get(2)?;
         let created = row.get::<_, i64>(3)? as f64 * 1000.0;
         let mut changed = row.get::<_, i64>(4)? as f64 * 1000.0;
@@ -85,7 +90,7 @@ fn read(home: &Path, id: Option<&str>, now: f64) -> rusqlite::Result<Vec<(Sessio
             continue;
         };
         let fresh = now - changed < RUNNING_MS;
-        let file: String = row.get(5)?;
+        let file = path_column(row, 5)?;
         let last = latest(home, &key, Path::new(&file), fresh || id.is_some()).unwrap_or_default();
         let waiting = last.waiting;
         let main_working = !waiting && fresh && last.status == "running";
@@ -178,8 +183,8 @@ fn children(db: &Connection, parent: &str, detail: Option<&str>) -> Vec<Child> {
             .unwrap_or(&title);
         Ok(Child {
             id: row.get(0)?,
-            path: row.get::<_, String>(1)?.into(),
-            cwd: row.get(2)?,
+            path: path_column(row, 1)?.into(),
+            cwd: path_column(row, 2)?,
             created: row.get::<_, i64>(3)? as f64 * 1000.0,
             updated: row.get::<_, i64>(4)? as f64 * 1000.0,
             closed: row.get::<_, String>(5)? == "closed",
@@ -232,7 +237,7 @@ fn listed(db: &Connection, session: &str, now: f64) -> Option<(String, String)> 
         "SELECT rollout_path, cwd FROM threads WHERE id = ?1 AND archived = 0
            AND source IN ('cli','vscode') AND updated_at >= ?2",
         params![session, ((now - RECENT_MS) / 1000.0) as i64],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((path_column(row, 0)?, path_column(row, 1)?)),
     )
     .ok()
 }
@@ -743,6 +748,53 @@ mod tests {
         assert!(children(&db, id, Some(child)).is_empty());
         db.execute("UPDATE threads SET archived = 1", []).unwrap();
         assert!(read(&home, None, 21000.0).unwrap().is_empty());
+        drop(db);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_paths_from_the_index_are_read() {
+        let id = "01000000-1111-2222-3333-444444444444";
+        let child = "02000000-1111-2222-3333-444444444444";
+        let home = std::env::temp_dir().join(format!("codex-verbatim-{}", std::process::id()));
+        let logs = home.join("sessions");
+        fs::create_dir_all(&logs).unwrap();
+        let verbatim = |path: &Path| format!(r"\\?\{}", path.display());
+        let file = logs.join(format!("rollout-{id}.jsonl"));
+        let sub = logs.join(format!("rollout-{child}.jsonl"));
+        let done = r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Hello"}}"#;
+        fs::write(&file, done).unwrap();
+        fs::write(&sub, done).unwrap();
+        let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id, cwd, title, created_at, updated_at, rollout_path, first_user_message, archived, source);
+             CREATE TABLE thread_spawn_edges(parent_thread_id, child_thread_id, status);",
+        )
+        .unwrap();
+        for (thread, path) in [(id, &file), (child, &sub)] {
+            db.execute(
+                "INSERT INTO threads VALUES (?1, ?2, 'Thread', 10, 20, ?3, '', 0, 'cli')",
+                params![thread, verbatim(&home), verbatim(path)],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'open')",
+            params![id, child],
+        )
+        .unwrap();
+        let cwd = home.to_str().unwrap();
+        let (session, chat) = read(&home, Some(id), 21000.0).unwrap().pop().unwrap();
+        assert_eq!(session.cwd.as_deref(), Some(cwd));
+        assert!(session.resume.unwrap().contains(cwd));
+        assert_eq!(chat.result, "Hello");
+        let (path, listed_cwd) = listed(&db, id, 21000.0).unwrap();
+        assert_eq!(listed_cwd, cwd);
+        assert!(rollout(&home, id, Path::new(&path)).is_some());
+        let agent = children(&db, id, None).pop().unwrap();
+        assert_eq!(agent.cwd, cwd);
+        assert!(rollout(&home, child, &agent.path).is_some());
         drop(db);
         fs::remove_dir_all(home).unwrap();
     }
