@@ -18,6 +18,9 @@ const TermView = (() => {
   .screen > div { height: 100%; }
   .screen > div.held { overflow: auto; }
   .screen > div.held .xterm { width: max-content; min-width: 100%; }
+  /* A touch drag scrolls the buffer through the shim below; the browser must not pan it away. */
+  .screen > div:not(.held) .xterm { touch-action: pan-x pinch-zoom; }
+  .screen .jump { position: absolute; right: 1.6rem; bottom: 1.1rem; z-index: 2; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line), 0 2px 8px #0008; }
   .screen:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
   .composer { padding: 0.7rem 1rem 0.8rem; background: var(--surface); border-top: 1px solid var(--line); }
   .composer .note { margin-bottom: 0.55rem; color: var(--muted); font-size: 0.93rem; }
@@ -97,8 +100,20 @@ const TermView = (() => {
   head.append(back, names, showDetails, shut);
   const ask = el('p', 'ask');
   ask.setAttribute('role', 'status');
-  const screen = el('div', 'screen scroll'), composer = el('div', 'composer'), note = el('p', 'note'), form = el('form', 'reply'), keys = el('div', 'keys');
+  // Not a .scroll: the screen itself never overflows, and overscroll-behavior would trap the
+  // wheel on the padding around the terminal instead of letting it through to the page.
+  const screen = el('div', 'screen'), composer = el('div', 'composer'), note = el('p', 'note'), form = el('form', 'reply'), keys = el('div', 'keys');
   note.setAttribute('role', 'status');
+  // Shown only while the buffer is scrolled up, over the bottom-right corner of the screen.
+  const jump = button('btn icon jump', '', 'terminal-jump-to-bottom', () => {
+    term?.scrollToBottom();
+    // Not on a phone, where focusing the terminal opens the keyboard.
+    if (!matchMedia('(pointer: coarse)').matches) term?.focus();
+  });
+  jump.append(icon('chev'));
+  jump.hidden = true;
+  set(jump, { 'aria-label': 'Scroll to bottom' });
+  const jumpShow = () => { jump.hidden = !term || term.buffer.active.viewportY >= term.buffer.active.baseY; };
   const label = el('label', 'sr', 'Reply'), reply = el('textarea'), submit = el('button', 'btn main', 'Send');
   label.htmlFor = reply.id = 'reply';
   Object.assign(reply, { rows: 1, autocomplete: 'off', placeholder: 'Reply to this session…' });
@@ -195,15 +210,21 @@ const TermView = (() => {
     offerSize();
   }
 
-  function connect(id) {
+  function connect(id, again) {
     clearTimeout(timer);
     const mine = socket = new WebSocket(`ws://${location.host}/ws?terminal=${encodeURIComponent(id)}`, ['terminal', $('meta[name="open-token"]').content]);
     mine.binaryType = 'arraybuffer';
-    mine.onopen = () => { if (socket === mine) { term.reset(); hold(false); } };
+    // ponytail: a retry keeps the buffer and the scroll position and skips the replay, which
+    // would only repeat what is already there. Output made while disconnected is lost until the
+    // program writes again; a replay offset in the protocol is the upgrade if that ever matters.
+    let skip = !!again;
+    mine.onopen = () => { if (socket === mine) { if (!again) term.reset(); hold(false); } };
     mine.onmessage = ({ data }) => {
       if (socket !== mine) return;
-      if (typeof data !== 'string') return term.write(new Uint8Array(data));
+      if (typeof data !== 'string') { if (!skip) term.write(new Uint8Array(data)); return; }
       const [what, ...rest] = data.split(' '), [a, b] = rest.map(Number);
+      if (what === 'live') skip = false;
+      if (skip && what === 'replay') return;
       // A callback runs after the writes before it and before the next one.
       if (what === 'replay' || what === 'size') term.write('', () => { if (socket === mine) { term.resize(a, b); if (held) offerSize(); } });
       if (what === 'dash') term.write('', () => { if (socket === mine) hold(a === 1); });
@@ -225,7 +246,7 @@ const TermView = (() => {
       if (ended !== null) return;
       problem = 'Disconnected. Trying again…';
       drawState();
-      timer = setTimeout(() => connect(id), 1000);
+      timer = setTimeout(() => connect(id, true), 1000);
     };
   }
 
@@ -237,6 +258,7 @@ const TermView = (() => {
     old?.close();
     term?.dispose();
     screen.replaceChildren();
+    jump.hidden = true;
     shown = term = fit = watch = ended = null;
     live = wants = false;
     clearTimeout(hintTimer);
@@ -257,7 +279,7 @@ const TermView = (() => {
     }
     if (shown !== id) return;
     const box = el('div');
-    screen.append(box);
+    screen.append(box, jump);
     term = new Terminal({
       fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, "Roboto Mono", monospace',
       fontSize: fontSize(),
@@ -281,6 +303,50 @@ const TermView = (() => {
       // The browser pastes, and copies what is selected.
       return !(key === 'v' || (key === 'c' && term.hasSelection()));
     });
+    term.onScroll(jumpShow);
+    term.onResize(jumpShow);
+    // The vendored xterm never calls Gesture.addTarget, so a touch drag does not scroll it, and
+    // it turns shift+wheel into horizontal scroll, which is hidden here. Both are done from outside.
+    const cell = () => term.element.querySelector('.xterm-screen').clientHeight / term.rows || 20;
+    let drag = null, wheelRest = 0;
+    term.element.addEventListener('pointerdown', (e) => {
+      // Held mode scrolls the wrapper natively; the scrollbar slider keeps its own drag.
+      if (e.pointerType !== 'touch' || drag || held || e.target.closest('.scrollbar')) return;
+      drag = { id: e.pointerId, y: e.clientY, cell: cell() };
+    });
+    term.element.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const steps = Math.trunc((drag.y - e.clientY) / drag.cell);
+      if (!steps) return;
+      e.preventDefault();
+      term.scrollLines(steps);
+      drag.y -= steps * drag.cell;
+    });
+    const endDrag = (e) => { if (drag && e.pointerId === drag.id) drag = null; };
+    term.element.addEventListener('pointerup', endDrag);
+    term.element.addEventListener('pointercancel', endDrag);
+    // Capture, so the wheel is decided before the vendored handlers; they skip a prevented event.
+    box.addEventListener('wheel', (e) => {
+      if (!term || e.ctrlKey || !e.deltaY) return;
+      const dy = e.deltaMode === 1 ? e.deltaY * cell() : e.deltaY;
+      if (e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        wheelRest += dy / cell();
+        const lines = Math.trunc(wheelRest);
+        if (lines) { term.scrollLines(lines); wheelRest -= lines; }
+        return;
+      }
+      // Held and taller than the app: at the buffer's edge the wheel goes to the wrapper.
+      if (held && !e.altKey && box.scrollHeight > box.clientHeight) {
+        const b = term.buffer.active;
+        if (e.deltaY > 0 ? b.viewportY >= b.baseY : b.viewportY <= 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          box.scrollTop += dy;
+        }
+      }
+    }, { capture: true, passive: false });
     watch = new ResizeObserver(() => { clearTimeout(watch.wait); watch.wait = setTimeout(offerSize, 100); });
     watch.observe(screen);
     connect(id);
