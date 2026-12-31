@@ -920,7 +920,7 @@ async fn page_socket(
                 None => served.await,
                 Some(device) => tokio::select! {
                     () = served => {}
-                    () = device.revoked() => {}
+                    () = app.access.ended(&device) => {}
                 },
             }
         })

@@ -47,6 +47,8 @@ The first release, planned as 1.0.0.
 
 - The server listens on `127.0.0.1` only, and browsers log in with a single-use link.
 - Optional access from your phone through Tailscale, off by default, with a list of logged-in devices that you can revoke.
-- Tailscale page: turn `tailscale serve` on or off, check the setup, make a login link, and see which devices are connected and logged in.
+- Tailscale page: a Host view and a Join view. The host sets up remote access in five numbered steps with a button or link for each, turn it on or off with no restart, make a login link, and see which devices are connected and logged in.
+- The Tailscale page links to Tailscale when Serve is not enabled on the tailnet, and on Linux shows the one command that lets the button work.
+- "Your computers" on the Tailscale page lists your other computers in the tailnet, with their system, whether they are online, and a link to open each.
 - QR code and copy button for the login link, a confirm step before revoke or turning serve off, and a host badge in the terminal bar.
 - Every page and browser tab title names the computer it comes from, with a `remote` mark on other devices.

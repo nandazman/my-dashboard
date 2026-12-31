@@ -13,22 +13,33 @@
   .col h2 { padding: 0 0 0.35rem; font-size: 1rem; font-weight: 400; color: var(--muted); }
   .card { border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
   .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; padding: 0.7rem 0.9rem; }
-  .card > :not([hidden]) ~ .row, .row + .row, .check + .check { border-top: 1px solid var(--line); }
+  .card > :not([hidden]) ~ .row, .row + .row, .step + .step { border-top: 1px solid var(--line); }
   .row > div:first-child { flex: 1 1 14rem; min-width: 0; }
   .row p { color: var(--muted); font-size: 0.93rem; overflow-wrap: anywhere; }
   .row p.title { color: var(--text); font-size: 1rem; font-weight: 600; }
   .state::before { content: ""; display: inline-block; width: 0.6rem; height: 0.6rem; margin-right: 0.45rem; border-radius: 50%; background: var(--done); }
   .state.ok::before { background: var(--accent); }
   .row .flag { margin-left: 0.3rem; }
+  .acts { display: flex; flex-wrap: wrap; gap: 0.5rem; }
   code { display: inline-block; max-width: 100%; padding: 0.1rem 0.4rem; border-radius: 5px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); font-family: var(--mono); font-size: 0.93rem; overflow-wrap: anywhere; color: var(--text); }
   .alert { background: var(--wait-tint); }
   .alert p { color: var(--text); }
-  .check { display: grid; grid-template-columns: 1.2rem minmax(0, 1fr); gap: 0.55rem; padding: 0.55rem 0.9rem; }
-  .check b { font-weight: 600; color: var(--accent); }
-  .check.no b { color: var(--wait-edge); }
-  .check p { color: var(--muted); font-size: 0.86rem; overflow-wrap: anywhere; }
+  .step { display: grid; grid-template-columns: 1.6rem minmax(0, 1fr); gap: 0.7rem; padding: 0.7rem 0.9rem; }
+  .step-no { width: 1.6rem; height: 1.6rem; display: grid; place-items: center; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); font-size: 0.86rem; font-weight: 600; }
+  .done .step-no { background: var(--tint); color: var(--accent); box-shadow: none; }
+  .step h3 { font-size: 1rem; font-weight: 400; color: var(--muted); }
+  .done h3 { color: var(--text); }
+  .step[aria-current] { box-shadow: inset 3px 0 0 var(--accent); }
+  .step[aria-current] .step-no { background: var(--accent); color: var(--bg); box-shadow: none; }
+  .step[aria-current] h3 { color: var(--text); font-weight: 600; }
+  .note { color: var(--muted); font-size: 0.86rem; overflow-wrap: anywhere; }
+  .do { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 0.6rem; margin-top: 0.5rem; }
+  .do > .card { justify-self: stretch; }
   .danger { color: var(--danger); box-shadow: inset 0 0 0 1px var(--line); }
   #copy-link { margin-top: 0.5rem; }
+  .toggle button { flex: 1; min-width: 0; height: auto; min-height: 2.4rem; padding: 0.35rem 0.6rem; text-align: center; }
+  .toggle button[aria-selected="true"] { background: var(--tint); color: var(--accent); font-weight: 600; }
+  .how h3 { color: var(--text); font-weight: 600; }
   #qr { display: block; width: min(16rem, 100%); margin-top: 0.6rem; padding: 1rem; border-radius: 9px; background: #fff; }
   #ask { margin: auto; width: min(26rem, calc(100vw - 2rem)); padding: 1.2rem; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); color: var(--text); box-shadow: 0 24px 64px #0004; }
   #ask::backdrop { background: #0006; }
@@ -45,26 +56,98 @@
 </div>
 <main id="body" class="page scroll" tabindex="-1">
 <div class="col" id="all" hidden>
-  <section aria-labelledby="h-serve">
-    <h2 id="h-serve">Serve</h2>
-    <div class="card">
-      <div class="row">
-        <div><p class="title state" id="serve-state" role="status"></p><p id="serve-note"></p></div>
-        <button type="button" class="btn" id="serve" data-test-id="tailscale-serve-toggle"></button>
-      </div>
-      <div class="row alert" id="refused" role="alert" hidden>
-        <div><p class="title"></p><p></p><p><code translate="no"></code></p></div>
-        <button type="button" class="btn soft" id="copy-command" data-test-id="tailscale-copy-command">Copy command</button>
-      </div>
-      <div class="row" id="address">
-        <div><p>Dashboard address</p><p><code translate="no"></code></p><p id="address-note">Does not open while serve is off.</p></div>
-        <button type="button" class="btn soft" id="copy-address" data-test-id="tailscale-copy-address">Copy address</button>
-      </div>
-    </div>
-  </section>
-  <section aria-labelledby="h-setup">
-    <h2 id="h-setup">Setup</h2>
-    <ul class="card" id="checks"></ul>
+  <div class="toggle" id="views" role="tablist" aria-label="Which side are you on?">
+    <button type="button" role="tab" id="tab-host" aria-controls="view-host" data-test-id="tailscale-tab-host">Host: share a computer</button>
+    <button type="button" role="tab" id="tab-join" aria-controls="view-join" data-test-id="tailscale-tab-join">Join: connect from another device</button>
+  </div>
+  <div class="col" id="view-host" role="tabpanel" aria-labelledby="tab-host">
+  <p id="host-intro"></p>
+  <section aria-labelledby="h-guide">
+    <h2 id="h-guide">On the host computer: set up remote access</h2>
+    <ol class="card">
+      <li class="step" id="step-1" data-test-id="tailscale-step-1">
+        <span class="step-no" aria-hidden="true">1</span>
+        <div>
+          <h3><span class="sr"></span>Install Tailscale on the host computer</h3>
+          <p class="note"></p>
+          <div class="do" hidden>
+            <p>Install it, then stay here. This page finds it by itself.</p>
+            <a class="btn main" target="_blank" rel="noopener noreferrer" href="https://tailscale.com/download" data-test-id="tailscale-download">Download Tailscale<span class="sr"> (new tab)</span></a>
+          </div>
+        </div>
+      </li>
+      <li class="step" id="step-2" data-test-id="tailscale-step-2">
+        <span class="step-no" aria-hidden="true">2</span>
+        <div>
+          <h3><span class="sr"></span>Sign in to Tailscale</h3>
+          <p class="note"></p>
+          <div class="do" hidden>
+            <p id="how"></p>
+            <p id="sign-command"><code translate="no">sudo systemctl enable --now tailscaled &amp;&amp; sudo tailscale up</code></p>
+            <div class="acts">
+              <a class="btn main" id="sign-in" target="_blank" rel="noopener noreferrer" data-test-id="tailscale-sign-in">Sign in<span class="sr"> (new tab)</span></a>
+              <a class="btn main" id="approve" target="_blank" rel="noopener noreferrer" href="https://login.tailscale.com/admin/machines" data-test-id="tailscale-approve-computer">Open the admin console<span class="sr"> (new tab)</span></a>
+              <button type="button" class="btn soft" id="copy-sign" data-test-id="tailscale-copy-sign-in-command">Copy command</button>
+            </div>
+          </div>
+        </div>
+      </li>
+      <li class="step" id="step-3" data-test-id="tailscale-step-3">
+        <span class="step-no" aria-hidden="true">3</span>
+        <div>
+          <h3><span class="sr"></span>Turn on MagicDNS and HTTPS certificates</h3>
+          <p class="note"></p>
+          <div class="do" hidden>
+            <p>On the DNS page of Tailscale, turn on MagicDNS, then choose Enable HTTPS. The certificate makes the name of this computer visible in a public log.</p>
+            <a class="btn main" target="_blank" rel="noopener noreferrer" href="https://login.tailscale.com/admin/dns" data-test-id="tailscale-dns-settings">Open DNS settings<span class="sr"> (new tab)</span></a>
+          </div>
+        </div>
+      </li>
+      <li class="step" id="step-4" data-test-id="tailscale-step-4">
+        <span class="step-no" aria-hidden="true">4</span>
+        <div>
+          <h3><span class="sr"></span>Enable remote access</h3>
+          <p class="note"></p>
+          <div class="do" hidden>
+            <div class="card">
+              <div class="row">
+                <div><p class="title state" id="serve-state" role="status"></p><p id="serve-note"></p></div>
+                <div class="acts">
+                  <button type="button" class="btn main" id="serve" data-test-id="tailscale-serve-toggle"></button>
+                  <button type="button" class="btn danger" id="serve-off" data-test-id="tailscale-turn-off"></button>
+                </div>
+              </div>
+              <div class="row alert" id="refused" role="alert" hidden>
+                <div><p class="title"></p><p></p><p><code translate="no"></code></p></div>
+                <button type="button" class="btn soft" id="copy-command" data-test-id="tailscale-copy-command">Copy command</button>
+                <a class="btn main" id="enable-link" target="_blank" rel="noopener noreferrer" data-test-id="tailscale-enable-serve">Enable Serve on Tailscale<span class="sr"> (new tab)</span></a>
+              </div>
+              <div class="row" id="address">
+                <div><p>Dashboard address</p><p><code translate="no"></code></p><p id="address-note">Does not open while remote access is off.</p></div>
+                <button type="button" class="btn soft" id="copy-address" data-test-id="tailscale-copy-address">Copy address</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </li>
+      <li class="step" id="step-5" data-test-id="tailscale-step-5">
+        <span class="step-no" aria-hidden="true">5</span>
+        <div>
+          <h3><span class="sr"></span>Make a login link for your laptop or phone</h3>
+          <p class="note"></p>
+          <div class="do" hidden>
+            <p id="give">Choose <b>New login link</b>, then open it on the other device. <a class="btn soft" href="#join" data-test-id="tailscale-see-join-steps">Steps for that device</a></p>
+            <div class="card">
+              <div class="row" id="add">
+                <div><p>The link works once, for 10 minutes. Send it only to yourself.</p><p id="link" role="status"></p><button type="button" class="btn soft" id="copy-link" data-test-id="tailscale-copy-login-link" hidden>Copy link</button><img id="qr" alt="QR code of the new login link. Scan it with your phone." hidden></div>
+                <button type="button" class="btn main" id="new-link" data-test-id="tailscale-new-login-link">New login link</button>
+              </div>
+              <div class="row" id="add-there"><div><p>To add a device, open this page on the host computer and make a login link there.</p></div></div>
+            </div>
+          </div>
+        </div>
+      </li>
+    </ol>
   </section>
   <section aria-labelledby="h-now">
     <h2 id="h-now">Connected now</h2>
@@ -76,13 +159,73 @@
     <div class="card">
       <ul id="devices"></ul>
       <div class="row" id="no-device"><div><p>No device is logged in.</p></div></div>
-      <div class="row" id="add">
-        <div><p class="title">Add a device</p><p>The link works once, for 10 minutes. This button shows only on the host computer.</p><p id="link" role="status"></p><button type="button" class="btn soft" id="copy-link" data-test-id="tailscale-copy-login-link" hidden>Copy link</button><img id="qr" alt="QR code of the new login link. Scan it with your phone." hidden></div>
-        <button type="button" class="btn main" id="new-link" data-test-id="tailscale-new-login-link">New login link</button>
-      </div>
-      <div class="row" id="add-there"><div><p>To add a device, make a login link on the host computer.</p></div></div>
     </div>
   </section>
+  </div>
+  <div class="col" id="view-join" role="tabpanel" aria-labelledby="tab-join" hidden>
+  <p id="join-intro"></p>
+  <section aria-labelledby="h-join">
+    <h2 id="h-join">Connect from your laptop or phone</h2>
+    <ol class="card">
+      <li class="step how" data-test-id="tailscale-join-step-1">
+        <span class="step-no" aria-hidden="true">1</span>
+        <div>
+          <h3>On your laptop or phone: install Tailscale</h3>
+          <div class="do">
+            <a class="btn soft" target="_blank" rel="noopener noreferrer" href="https://tailscale.com/download" data-test-id="tailscale-download-device">Download Tailscale<span class="sr"> (new tab)</span></a>
+          </div>
+        </div>
+      </li>
+      <li class="step how" data-test-id="tailscale-join-step-2">
+        <span class="step-no" aria-hidden="true">2</span>
+        <div>
+          <h3>On your laptop or phone: sign in to Tailscale</h3>
+          <div class="do">
+            <p>Use the same account<span id="account"></span>.</p>
+          </div>
+        </div>
+      </li>
+      <li class="step how" data-test-id="tailscale-join-step-3">
+        <span class="step-no" aria-hidden="true">3</span>
+        <div>
+          <h3>On the host computer: make a login link</h3>
+          <div class="do">
+            <p>Open this page there, choose <b>Host</b>, then <b>New login link</b>.</p>
+            <p class="note" id="join-off"></p>
+            <a class="btn soft" id="to-host" href="#host" data-test-id="tailscale-go-to-host">Go to the Host steps</a>
+          </div>
+        </div>
+      </li>
+      <li class="step how" data-test-id="tailscale-join-step-4">
+        <span class="step-no" aria-hidden="true">4</span>
+        <div>
+          <h3>On your laptop or phone: open the link</h3>
+          <div class="do">
+            <p>Open the link there, or scan the QR code with it, within 10 minutes. It works once.</p>
+          </div>
+        </div>
+      </li>
+      <li class="step how" data-test-id="tailscale-join-step-5">
+        <span class="step-no" aria-hidden="true">5</span>
+        <div>
+          <h3>On your laptop or phone: next time, just open the address</h3>
+          <div class="do">
+            <p><code translate="no" id="join-address"></code></p>
+            <p class="note">No new link is needed while that device stays logged in.</p>
+          </div>
+        </div>
+      </li>
+    </ol>
+  </section>
+  <section aria-labelledby="h-computers">
+    <h2 id="h-computers">Your computers</h2>
+    <div class="card">
+      <ul id="computers"></ul>
+      <div class="row" id="no-computer"><div><p>No other computer of yours is in the tailnet.</p></div></div>
+      <div class="row" id="first-time"><div><p>To open one, enable remote access in the dashboard on that computer. The first time, also make a login link there.</p></div></div>
+    </div>
+  </section>
+  </div>
 </div>
 </main>
 <dialog id="ask" aria-labelledby="ask-title" aria-describedby="ask-text" data-test-id="tailscale-confirm-dialog">
@@ -96,9 +239,12 @@
 <script nonce="{{NONCE}}">
 const { $, el, put, sync, count, toast } = Dash;
 const TOKEN = $('meta[name="open-token"]').content;
-const POLL_MS = 5000;
+const POLL_MS = 5000, PROBE_MS = 60000;
+const ENV = 'AGENT_DASHBOARD_REMOTE_HOST and AGENT_DASHBOARD_REMOTE_USER';
 const OS = { windows: 'Windows', linux: 'Linux', android: 'Android' }; // the others come as they are written
 let now = null, refused = null, busy = null, asked = 0, timer = 0;
+
+const answers = new Map(); // by host, whether something answered the last probe
 
 const agoOf = (ms) => (ms < 60000 ? 'now' : `${Math.floor(ms / 60000)} min ago`);
 const madeOf = (at) => new Date(at).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -110,14 +256,66 @@ function browserOf(about) {
   return `${name || 'Unknown browser'}${os ? ` on ${os}` : ''}`;
 }
 
-function checks() {
-  const { host, user, serve, settingHost, problem, port } = now;
-  return [
-    [!problem, 'Tailscale is running', problem || (user ? `Signed in as ${user}` : 'Signed in')],
-    [serve.on, 'Serve is on', serve.on ? `Port ${port}` : problem ? 'Tailscale must run first.' : serve.blocked ? 'Port 443 is in use, see above.' : 'Use the button above.'],
-    [!!settingHost, 'Remote settings are set', settingHost ? 'AGENT_DASHBOARD_REMOTE_HOST and AGENT_DASHBOARD_REMOTE_USER' : 'Set AGENT_DASHBOARD_REMOTE_HOST (a name that ends in .ts.net) and AGENT_DASHBOARD_REMOTE_USER (your Tailscale login), then restart the server.'],
-    [!!host && host === settingHost, 'Host name matches this computer', !host ? 'Not known until Tailscale runs.' : host === settingHost ? host : settingHost ? `The setting is ${settingHost}, but this computer is ${host}.` : `This computer is ${host}.`],
+const isOn = () => now.serve.on && !!now.settingHost && (now.settingFromEnv || now.settingRight);
+
+// The answer cannot be read from here, so it does not tell what answers.
+function probe(host) {
+  const old = answers.get(host);
+  if (old && Date.now() - old.at < PROBE_MS) return old.text;
+  const one = { at: Date.now(), text: old?.text || 'Checking its address…' };
+  answers.set(host, one);
+  fetch(`https://${host}/`, { mode: 'no-cors', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(8000) })
+    .then(() => 'Something answers at its address', () => 'Nothing answers at its address')
+    .then((text) => { one.text = text; render(); });
+  return one.text;
+}
+
+// What the settings say, when that is not plain from the step itself.
+function settingNote() {
+  const { host, settingHost, settingFromEnv, settingProblem } = now;
+  if (settingProblem) return `The environment variables are not right: ${settingProblem}. Then restart the server.`;
+  if (settingFromEnv) return `From the environment variables ${ENV}${settingHost ? '' : ', but turned off until the next start of the server'}.`;
+  return host && settingHost && host !== settingHost ? `The setting is ${settingHost}, but this computer is ${host}.` : '';
+}
+
+// The first step that is not done is the current one. Returns its number.
+function steps() {
+  const { installed, state, signIn, certificate, problem, user, remote, devices } = now;
+  const done = [installed, installed && !problem, certificate, isOn(), isOn() && devices.length > 0];
+  const current = done.indexOf(false) + 1;
+  const notes = [
+    'Installed.',
+    user ? `Signed in as ${user}.` : 'Signed in.',
+    'Tailscale gives this computer a certificate for its name.',
+    'Your logged-in devices can get in.',
+    count(devices.length, 'device') + ' logged in.',
   ];
+  done.forEach((ok, i) => {
+    const li = $(`#step-${i + 1}`), here = current === i + 1;
+    li.classList.toggle('done', !!ok);
+    here ? li.setAttribute('aria-current', 'step') : li.removeAttribute('aria-current');
+    put(li.querySelector('.step-no'), ok ? '✓' : `${i + 1}`);
+    put(li.querySelector('h3 .sr'), ok ? 'Done: ' : here ? 'Current step: ' : 'Not done: ');
+    let note = ok ? notes[i] : '';
+    if (i === 1 && here) note = problem;
+    if (i === 3) note = settingNote() || note;
+    put(li.querySelector('.note'), note);
+    li.querySelector('.note').hidden = !note;
+    li.querySelector('.do').hidden = !here;
+  });
+
+  const linux = document.documentElement.dataset.os === 'linux', approval = state === 'NeedsMachineAuth';
+  put($('#how'), remote ? 'Do this on the host computer.'
+    : approval ? 'Approve it on the Machines page of Tailscale.'
+    : signIn ? 'Choose Sign in, and use the account that your other devices use.'
+    : linux ? 'Run this once in a terminal on this computer. It prints a link to sign in.'
+    : `Click the Tailscale icon near the clock, then choose ${state === 'Stopped' ? 'Connect' : 'Log in'}. If there is no icon, start Tailscale from the Start menu.`);
+  $('#sign-in').hidden = remote || approval || !signIn;
+  if (signIn) $('#sign-in').href = signIn;
+  $('#approve').hidden = !approval;
+  $('#sign-command').hidden = $('#copy-sign').hidden = remote || approval || !linux || !!signIn;
+  put($('#account'), user ? `, ${user}` : ' as the host computer');
+  return current;
 }
 
 // Escape and Cancel both answer no.
@@ -134,19 +332,67 @@ function ask(title, text, action) {
 $('#ask-no').onclick = () => $('#ask').close();
 $('#ask-yes').onclick = () => $('#ask').close('yes');
 
+// The view in the address, else the side that opens the page.
+let chosen = location.hash.slice(1);
+function view() {
+  const name = chosen === 'host' || chosen === 'join' ? chosen : now.remote ? 'join' : 'host';
+  for (const one of ['host', 'join']) {
+    const tab = $(`#tab-${one}`);
+    tab.setAttribute('aria-selected', one === name);
+    tab.tabIndex = one === name ? 0 : -1;
+    $(`#view-${one}`).hidden = one !== name;
+  }
+}
+function choose(name) {
+  chosen = name;
+  history.replaceState(null, '', `#${name}`);
+  view();
+  $(`#tab-${name}`).focus();
+}
+$('#tab-host').onclick = () => choose('host');
+$('#tab-join').onclick = () => choose('join');
+$('#views').onkeydown = (e) => {
+  const other = e.target.id === 'tab-host' ? 'join' : 'host';
+  const name = { ArrowLeft: other, ArrowRight: other, Home: 'host', End: 'join' }[e.key];
+  if (!name) return;
+  e.preventDefault();
+  choose(name);
+};
+// Other hashes, as the one of the skip link, leave the view as it is.
+addEventListener('hashchange', () => {
+  const name = location.hash.slice(1);
+  if (now && (name === 'host' || name === 'join')) choose(name);
+});
+
 const flag = () => el('span', 'flag', 'this device');
 function render() {
-  const { remote, serve, problem, host, connected, devices } = now, off = !serve.on;
+  const { remote, serve, problem, host, connected, devices, computers, settingHost, settingFromEnv, settingProblem } = now, on = isOn();
   $('#all').hidden = false;
-  put($('#serve-state'), serve.on ? 'Serve is on' : problem ? 'Serve is not available' : 'Serve is off');
-  $('#serve-state').classList.toggle('ok', serve.on);
+  view();
+  const name = host ? host.split('.')[0] : 'the host computer';
+  put($('#host-intro'), remote ? `The host is ${name}, the computer that runs this dashboard. Do these steps there, not on the device in your hand.` : `You are the host: do these steps here, on ${name}, to let your other devices in.`);
+  put($('#join-intro'), remote ? `You joined ${name} from this device. Follow these steps for one more laptop or phone.` : `For the laptop or phone that connects to ${name}. Each step says where to do it.`);
+  put($('#join-off'), on ? '' : `Remote access is off on ${name} now. Finish the Host steps first.`);
+  $('#join-off').hidden = on;
+  $('#to-host').hidden = remote;
+  put($('#join-address'), host ? `https://${host}` : 'https://<name of the host>.ts.net');
+  const current = steps();
+  put($('#serve-state'), on ? 'Remote access is on' : problem ? 'Remote access is not available' : 'Remote access is off');
+  $('#serve-state').classList.toggle('ok', on);
   put($('#serve-note'), remote ? 'You are connected through it. Turn it off on the host computer, so you do not lock yourself out.'
     : problem || serve.blocked
-    || (serve.on ? 'Devices in your tailnet can open the address below. It stays on after a restart.' : 'Only this computer can open the dashboard. The dashboard does not turn serve on by itself.'));
-  const button = $('#serve');
-  put(button, busy || (serve.on ? 'Turn off' : refused ? 'Try again' : 'Turn on'));
-  button.className = `btn ${serve.on ? 'danger' : 'main'}`;
-  button.disabled = !!(remote || problem || serve.blocked || busy);
+    || (on ? 'Your logged-in devices can open the address below. It stays on after a restart.' : 'Only this computer can open the dashboard.'));
+  const saved = !!settingHost && !settingFromEnv, enable = $('#serve'), stop = $('#serve-off');
+  put(enable, busy === 'on' ? 'Turning on…' : refused?.on ? 'Try again' : 'Enable remote access');
+  put(stop, busy === 'off' ? 'Turning off…' : refused && !refused.on ? 'Try again' : 'Turn off');
+  enable.hidden = on || remote || current !== 4;
+  stop.hidden = !(on || serve.on || saved);
+  // Also outside its own step, so that what is on can be seen and turned off.
+  $('#step-4 .do').hidden = current !== 4 && stop.hidden && !refused;
+  $('#step-5 .do').hidden = !on && current !== 5;
+  enable.disabled = !!(problem || settingProblem || busy || (serve.blocked && !serve.on));
+  // A saved setting can always be removed, which is enough to keep every other device out.
+  stop.disabled = !!(remote || busy || (!saved && (problem || serve.blocked)));
 
   const alert = $('#refused'), [title, text, line] = alert.firstElementChild.children;
   alert.hidden = !refused;
@@ -155,29 +401,37 @@ function render() {
     put(text, refused.text);
     put(line.firstChild, refused.command || '');
     line.hidden = $('#copy-command').hidden = !refused.command;
+    $('#enable-link').hidden = !refused.enable;
+    if (refused.enable) $('#enable-link').href = refused.enable;
   }
   $('#address').hidden = !host;
   put($('#address code'), host ? `https://${host}` : '');
-  $('#address-note').hidden = serve.on;
+  $('#address-note').hidden = on;
 
-  sync($('#checks'), checks(), (check, i) => i, () => {
-    const li = el('li', 'check'), sign = el('b'), box = el('div'), name = el('span');
-    sign.setAttribute('aria-hidden', 'true');
-    box.append(el('span', 'sr'), name, el('p'));
-    li.append(sign, box);
+  sync($('#computers'), computers, (one) => one.host, (one) => {
+    const li = el('li', 'row'), box = el('div'), title = el('p', 'title state'), open = el('a', 'btn soft', 'Open'), name = one.host.split('.')[0];
+    title.append(el('span', '', name), ...(one.here ? [flag()] : []));
+    title.title = one.host;
+    box.append(title, el('p'));
+    open.href = `https://${one.host}/`;
+    open.target = '_blank';
+    open.rel = 'noopener noreferrer';
+    open.dataset.testId = `tailscale-open-${name}`;
+    open.setAttribute('aria-label', `Open ${name} in a new tab`);
+    li.append(box, open);
     return li;
-  }, (li, [ok, name, note]) => {
-    const [sign, box] = li.children;
-    li.className = `check${ok ? '' : ' no'}`;
-    put(sign, ok ? '✓' : '✗');
-    put(box.children[0], ok ? 'Done: ' : 'Not done: ');
-    put(box.children[1], name);
-    put(box.children[2], note);
+  }, (li, one) => {
+    const [title, note] = li.firstChild.children;
+    title.classList.toggle('ok', one.online);
+    put(note, [OS[one.os] || one.os, one.online ? 'Online' : 'Offline', one.online && !one.here && probe(one.host)].filter(Boolean).join(' · '));
   });
+  $('#computers').hidden = !computers.length;
+  $('#no-computer').hidden = !!computers.length;
+  $('#first-time').hidden = !computers.length;
 
   $('#connected').hidden = !connected.length;
   $('#alone').hidden = !!connected.length;
-  put($('#alone'), off ? 'No device can connect while serve is off.' : 'No other device is connected.');
+  put($('#alone'), !on ? 'No device can connect while remote access is off.' : 'No other device is connected.');
   sync($('#connected'), connected, (one) => `${one.name}${one.here ? ' here' : ''}`, (one) => {
     const li = el('li', 'row'), box = el('div'), title = el('p', 'title state ok');
     title.append(el('span', '', `${one.name}${one.os ? ` · ${OS[one.os] || one.os}` : ''}`), ...(one.here ? [flag()] : []));
@@ -204,7 +458,7 @@ function render() {
   });
   $('#devices').hidden = !devices.length;
   $('#no-device').hidden = !!devices.length;
-  $('#add').hidden = remote;
+  $('#add').hidden = $('#give').hidden = remote;
   $('#add-there').hidden = !remote;
 }
 
@@ -227,7 +481,7 @@ async function load() {
   put($('#status'), failed);
   if (!failed) {
     now = next;
-    if (now.serve.on === refused?.on) refused = null;
+    if (refused && (refused.on ? isOn() : !now.serve.on && !refused.stays)) refused = null;
     render();
   }
   timer = setTimeout(load, POLL_MS);
@@ -242,10 +496,10 @@ async function post(path, body) {
   }
 }
 
-$('#serve').onclick = async () => {
-  const on = !now.serve.on, word = on ? 'on' : 'off';
-  if (!on && !await ask('Turn serve off?', 'Other devices can no longer open the dashboard until you turn serve on again.', 'Turn off')) return;
-  busy = on ? 'Turning on…' : 'Turning off…';
+async function change(on) {
+  const word = on ? 'on' : 'off';
+  if (!on && !await ask('Turn remote access off?', 'Other devices are cut off at once, also their open terminals. Their sessions keep running. They can come back when you enable it again.', 'Turn off')) return;
+  busy = word;
   refused = null;
   render();
   const res = await post('serve', { on });
@@ -253,14 +507,18 @@ $('#serve').onclick = async () => {
   if (!res.ok) {
     const admin = document.documentElement.dataset.os === 'windows' ? 'a terminal that runs as administrator' : 'a terminal';
     refused = res.command
-      ? { on, title: 'Permission refused', text: `Tailscale would not let the dashboard turn serve ${word}. Run this once in ${admin} on this computer:`, command: res.command }
-      : { on, title: `Could not turn serve ${word}`, text: res.message };
+      ? { on, title: 'Permission refused', text: `${on ? '' : 'Only this computer can open the dashboard now. '}Tailscale would not let the dashboard turn serve ${word}. Run this once in ${admin} on this computer, then choose "Try again":`, command: res.command }
+      : res.enable
+        ? { on, title: 'Serve is not enabled on your tailnet', text: 'Tailscale asks you to allow it once. Enable it there, then come back and choose "Try again".', enable: res.enable }
+        : { on, stays: res.status === 500, title: on ? 'Could not turn remote access on' : 'Could not turn serve off', text: res.message };
   }
   render();
   await load();
   // A disabled button loses the focus.
-  if (document.activeElement === document.body) $('#serve').focus({ preventScroll: true });
-};
+  if (document.activeElement === document.body) ['#serve', '#new-link', '#serve-off'].map((id) => $(id)).find((one) => one.offsetParent && !one.disabled)?.focus({ preventScroll: true });
+}
+$('#serve').onclick = () => change(true);
+$('#serve-off').onclick = () => change(false);
 
 async function revokeDevice(button, device, name) {
   if (!await (device.here
@@ -293,7 +551,7 @@ $('#new-link').onclick = async () => {
   showLogin(res.link, res.link && res.qr);
 };
 
-for (const [button, source] of [['#copy-command', '#refused code'], ['#copy-address', '#address code'], ['#copy-link', '#link code']]) {
+for (const [button, source] of [['#copy-command', '#refused code'], ['#copy-address', '#address code'], ['#copy-link', '#link code'], ['#copy-sign', '#sign-command code']]) {
   const label = $(button).textContent;
   let back = 0;
   $(button).onclick = async () => {

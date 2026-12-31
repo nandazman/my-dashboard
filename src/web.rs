@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::{
     asks::{self, Refused},
-    auth::{self, Access, Device, Remote, same},
+    auth::{self, Access, Device, same},
     codex, codex_refs, files,
     hidden::Hidden,
     history::Ask,
@@ -162,8 +162,6 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> (Arc<Sessions>, Route
 pub struct Gate {
     pub port: u16,
     pub access: Arc<Access>,
-    /// None if only this computer may come in.
-    pub remote: Option<Remote>,
     pub seen: Arc<Seen>,
 }
 
@@ -204,7 +202,7 @@ pub async fn guard(State(gate): State<Arc<Gate>>, mut request: Request, next: Ne
             tokio::select! {
                 response = next.run(request) => response,
                 // Its body can still be on the way.
-                () = device.revoked() => not_logged_in(api, true),
+                () = gate.access.ended(&device) => not_logged_in(api, true),
             }
         }
         Err(mut refused) => {
@@ -238,9 +236,9 @@ fn admit(gate: &Gate, request: &Request, api: bool) -> Result<Option<Device>, Bo
     };
     let path = request.uri().path();
     let read = matches!(*request.method(), Method::GET | Method::HEAD);
-    let remote = gate.remote.as_ref();
+    let remote = gate.access.remote();
     let remote = remote.filter(|_| proxied(request.headers()));
-    if let Some(remote) = remote {
+    if let Some(remote) = &remote {
         // serve passes on the Host that the client sent, so another device can also name 127.0.0.1 here.
         let right = text("host") == Some(&remote.host)
             && text("tailscale-user-login") == Some(&remote.user)

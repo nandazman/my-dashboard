@@ -1345,6 +1345,7 @@ impl FakeTailscale {
             @if \"%1\"==\"status\" (type status.json & exit /b 0)\r\n\
             @if \"%2\"==\"status\" (type serve.json & exit /b 0)\r\n\
             @echo %*>>calls\r\n\
+            @if exist ask.txt (type ask.txt & ping -n 60 127.0.0.1 >nul)\r\n\
             @if exist denied (echo Access denied: serve config denied 1>&2 & exit /b 1)\r\n\
             @if \"%2\"==\"--bg\" (copy /y on.json serve.json >nul) else (copy /y off.json serve.json >nul)\r\n",
         );
@@ -1357,6 +1358,7 @@ impl FakeTailscale {
             if [ \"$1\" = status ]; then exec cat status.json; fi\n\
             if [ \"$2\" = status ]; then exec cat serve.json; fi\n\
             echo \"$*\" >> calls\n\
+            if [ -e ask.txt ]; then cat ask.txt; exec sleep 60; fi\n\
             if [ -e denied ]; then echo 'Access denied: serve config denied' >&2; exit 1; fi\n\
             if [ \"$2\" = --bg ]; then cp on.json serve.json; else cp off.json serve.json; fi\n",
         );
@@ -1370,7 +1372,10 @@ impl FakeTailscale {
             "BackendState": "Running",
             "Self": { "DNSName": format!("{HOST}."), "OS": "windows", "UserID": 7, "TailscaleIPs": ["100.64.0.1"] },
             "User": { "7": { "LoginName": USER } },
-            "Peer": { "a": { "DNSName": "phone.tail1234.ts.net.", "OS": "iOS", "TailscaleIPs": ["100.64.0.2"] } },
+            "Peer": {
+                "a": { "DNSName": "phone.tail1234.ts.net.", "OS": "iOS", "TailscaleIPs": ["100.64.0.2"] },
+                "b": { "DNSName": "laptop.tail1234.ts.net.", "OS": "linux", "UserID": 7, "Online": true, "TailscaleIPs": ["100.64.0.3"] },
+            },
         });
         fake.write("status.json", &status.to_string());
         (fake, json!(command).to_string())
@@ -1394,8 +1399,12 @@ fn serving(port: u16) -> String {
 
 /// The server with a fake `tailscale`, and with the token of the Tailscale page in place of the other one.
 fn start_tailscale(name: &str) -> (Server, FakeTailscale) {
+    start_tailscale_with(name, &REMOTE)
+}
+
+fn start_tailscale_with(name: &str, env: &[(&str, &str)]) -> (Server, FakeTailscale) {
     let (fake, command) = FakeTailscale::new(name);
-    let env = [REMOTE[0], REMOTE[1], ("TAILSCALE_CMD", &*command)];
+    let env = [env, &[("TAILSCALE_CMD", &*command)]].concat();
     let program = Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs"));
     let mut server = Server::start_with(program, None, &env);
     fake.write("on.json", &serving(server.port));
@@ -1435,8 +1444,11 @@ fn turns_serve_on_and_off_but_leaves_other_uses_alone() {
 
     fake.write("denied", "");
     let (status, body) = serve(false);
-    let sudo = if cfg!(windows) { "" } else { "sudo " };
-    let command = format!("{sudo}tailscale serve --https=443 off");
+    let command = if cfg!(windows) {
+        "tailscale serve --https=443 off"
+    } else {
+        "sudo tailscale set --operator=$USER"
+    };
     assert_eq!((status, &body["command"]), (403, &json!(command)), "{body}");
     fs::remove_file(fake.0.join("denied")).unwrap();
     assert_eq!(serve(false).0, 200);
@@ -1457,6 +1469,131 @@ fn turns_serve_on_and_off_but_leaves_other_uses_alone() {
     assert_eq!(fake.calls().len(), 3);
 }
 
+#[tokio::test]
+async fn remote_access_turns_on_and_off_without_a_restart() {
+    let (mut server, fake) = start_tailscale_with("access", &[]);
+    let (port, page) = (server.port, format!("https://{HOST}"));
+    let sessions = get(port, "/", &server.cookie);
+    let (_, sessions) = sessions
+        .split_once("name=\"open-token\" content=\"")
+        .unwrap();
+    let state = || body_of(&get(port, "/api/tailscale", &server.cookie));
+    let set = |body: Value| server.post("/api/tailscale/serve", body);
+    let saved = |server: &Server| {
+        let folder = if cfg!(windows) {
+            "agent-dashboard"
+        } else {
+            ".local/state/agent-dashboard"
+        };
+        server.home.join(folder).join("remote-access.json")
+    };
+    let visit = |cookie: &str| remote_get(&server, "/", &served(HOST, Some(USER), cookie)).0;
+    assert_eq!(visit(""), 403);
+    assert_eq!(server.post("/api/tailscale/link", json!({})).0, 409);
+
+    // The tailnet does not have serve yet: the link comes at once, and nothing is let in.
+    let link = "https://login.tailscale.com/f/serve?node=nAbc1CNTRL";
+    fake.write(
+        "ask.txt",
+        &format!(
+            "Serve is not enabled on your tailnet.\r\nTo enable, visit:\r\n\r\n         {link}\r\n"
+        ),
+    );
+    let (status, answer) = set(json!({ "on": true }));
+    assert_eq!((status, &answer["enable"]), (409, &json!(link)), "{answer}");
+    assert!(visit("") == 403 && !saved(&server).exists());
+    fs::remove_file(fake.0.join("ask.txt")).unwrap();
+
+    // The name and the user come from Tailscale, whatever the request says.
+    let (status, answer) =
+        set(json!({ "on": true, "host": "x.ts.net", "user": "you@example.com" }));
+    assert_eq!(status, 200, "{answer}");
+    let now = state();
+    assert_eq!(
+        (
+            &now["settingHost"],
+            &now["settingRight"],
+            &now["settingFromEnv"]
+        ),
+        (&json!(HOST), &json!(true), &json!(false)),
+        "{now}"
+    );
+    assert_eq!(
+        now["computers"],
+        json!([{ "host": "laptop.tail1234.ts.net", "os": "linux", "online": true, "here": false }])
+    );
+    let new_device = || {
+        let (_, answer) = server.post("/api/tailscale/link", json!({}));
+        let path = answer["link"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&page)
+            .unwrap()
+            .to_string();
+        let (status, answer) = remote_get(&server, &path, &served(HOST, Some(USER), ""));
+        assert_eq!(status, 302, "{answer}");
+        let (_, cookie) = answer.split_once("set-cookie: ").unwrap();
+        cookie.split(';').next().unwrap().to_string()
+    };
+    let phone = new_device();
+    assert_eq!(visit(&phone), 200);
+    assert_eq!(
+        remote_get(&server, "/", &served(HOST, Some("you@example.com"), &phone)).0,
+        403
+    );
+
+    // Off ends an open terminal, even when Tailscale refuses to turn serve off.
+    let page_token = std::mem::replace(&mut server.token, sessions[..64].into());
+    let mut socket = remote_socket(&server, &phone, &page).await.unwrap();
+    server.token = page_token;
+    fake.write("denied", "");
+    assert_eq!(
+        server
+            .post("/api/tailscale/serve", json!({ "on": false }))
+            .0,
+        403
+    );
+    let cut = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+    assert!(cut.await.is_ok(), "the terminal is still open");
+    let visit = |server: &Server| remote_get(server, "/", &served(HOST, Some(USER), &phone)).0;
+    assert!(visit(&server) == 403 && !saved(&server).exists());
+    fs::remove_file(fake.0.join("denied")).unwrap();
+    assert_eq!(
+        server
+            .post("/api/tailscale/serve", json!({ "on": false }))
+            .0,
+        200
+    );
+
+    // The device is still logged in when it is on again, also after a restart. A damaged file lets nobody in.
+    assert_eq!(
+        server.post("/api/tailscale/serve", json!({ "on": true })).0,
+        200
+    );
+    server.restart(&[]);
+    assert_eq!(visit(&server), 200);
+    // The environment wins, and half of it is off.
+    server.restart(&[
+        ("AGENT_DASHBOARD_REMOTE_HOST", "other.tail1234.ts.net"),
+        REMOTE[1],
+    ]);
+    assert_eq!(visit(&server), 403);
+    server.restart(&[REMOTE[0]]);
+    assert_eq!(visit(&server), 403);
+    for broken in [
+        "",
+        "{",
+        r#"{"host":"pc.tail1234.ts.net","user":""}"#,
+        r#"{"host":"pc.example.com","user":"me@example.com"}"#,
+    ] {
+        fs::write(saved(&server), broken).unwrap();
+        server.restart(&[]);
+        assert_eq!(visit(&server), 403, "{broken}");
+    }
+}
+
 #[test]
 fn a_hung_or_missing_tailscale_does_not_hold_the_server_up() {
     let (server, fake) = start_tailscale("slow");
@@ -1471,10 +1608,13 @@ fn a_hung_or_missing_tailscale_does_not_hold_the_server_up() {
     assert!(problem.contains("did not answer in time"), "{problem}");
 
     let program = Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs"));
-    let missing = Server::start_with(program, None, &[]);
+    // Named, so that the real one of this PC is not looked for where its installer puts it.
+    let none = [("TAILSCALE_CMD", r#"["no-such-tailscale"]"#)];
+    let missing = Server::start_with(program, None, &none);
     let answer = body_of(&get(missing.port, "/api/tailscale", &missing.cookie));
     let problem = answer["problem"].as_str().unwrap();
     assert!(problem.contains("not found"), "{problem}");
+    assert_eq!(answer["installed"], false, "{answer}");
 }
 
 #[tokio::test]

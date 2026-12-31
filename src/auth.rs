@@ -13,7 +13,9 @@ use std::{
 };
 
 use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use tokio::sync::watch;
 
 use crate::{Error, hex};
 
@@ -122,7 +124,7 @@ pub fn same(a: &str, b: &str) -> bool {
 }
 
 /// Who may come in through `tailscale serve`.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Remote {
     /// The name of this computer in the tailnet.
     pub host: String,
@@ -131,29 +133,53 @@ pub struct Remote {
 }
 
 impl Remote {
+    /// None unless both are right.
+    pub fn new(host: &str, user: &str) -> Option<Self> {
+        // Tailscale prints the name with a dot at the end.
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let user = user.trim().to_string();
+        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.');
+        let name = host.strip_suffix(".ts.net")?;
+        let right = !name.is_empty() && name.bytes().all(plain) && !user.is_empty();
+        right.then_some(Self { host, user })
+    }
+
+    /// From the environment, else what the Tailscale page saved. An error also means that only this computer gets in.
+    pub fn load() -> Result<Option<Self>, Error> {
+        if let Some(remote) = Self::from_env()? {
+            return Ok(Some(remote));
+        }
+        let file = remote_file();
+        let text = match fs::read_to_string(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            text => text?,
+        };
+        let saved = serde_json::from_str::<Self>(&text).ok();
+        let saved = saved.and_then(|saved| Self::new(&saved.host, &saved.user));
+        let why = || format!("{} is damaged", file.display());
+        Ok(Some(saved.ok_or_else(why)?))
+    }
+
     /// None if neither is set. An error also means that only this computer gets in.
     pub fn from_env() -> Result<Option<Self>, Error> {
         const HOST: &str = "AGENT_DASHBOARD_REMOTE_HOST";
         const USER: &str = "AGENT_DASHBOARD_REMOTE_USER";
         let get = |name| std::env::var(name).unwrap_or_default().trim().to_string();
-        // Tailscale prints the name with a dot at the end.
-        let host = get(HOST).trim_end_matches('.').to_ascii_lowercase();
-        let user = get(USER);
+        let (host, user) = (get(HOST), get(USER));
         if host.is_empty() && user.is_empty() {
             return Ok(None);
         }
-        let right = |name: &str| {
-            let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.');
-            !name.is_empty() && name.bytes().all(plain)
-        };
-        if user.is_empty() || !host.strip_suffix(".ts.net").is_some_and(right) {
-            let why = format!(
+        let why = || {
+            format!(
                 "set both {HOST} (a name that ends in .ts.net) and {USER} (your Tailscale login)"
-            );
-            return Err(why.into());
-        }
-        Ok(Some(Self { host, user }))
+            )
+        };
+        Ok(Some(Self::new(&host, &user).ok_or_else(why)?))
     }
+}
+
+fn remote_file() -> PathBuf {
+    folder().join("remote-access.json")
 }
 
 fn devices_folder() -> PathBuf {
@@ -176,8 +202,7 @@ impl Device {
         devices_folder().join(&self.id)
     }
 
-    /// Ends when the device is revoked.
-    pub async fn revoked(&self) {
+    async fn revoked(&self) {
         while self.file().is_file() {
             tokio::time::sleep(REVOKED_CHECK).await;
         }
@@ -218,6 +243,8 @@ pub struct Access {
     /// The nonce of each used link, and when the link was made.
     used: Mutex<HashMap<String, u64>>,
     pass: String,
+    /// None if only this computer may come in. Everything that asks reads it here, so a change counts at once.
+    remote: watch::Sender<Option<Remote>>,
 }
 
 impl Access {
@@ -233,6 +260,48 @@ impl Access {
             started,
             used: Mutex::default(),
             pass,
+            remote: watch::Sender::new(None),
+        }
+    }
+
+    pub fn remote(&self) -> Option<Remote> {
+        self.remote.borrow().clone()
+    }
+
+    pub fn set_remote(&self, remote: Option<Remote>) {
+        self.remote.send_if_modified(|now| {
+            let changed = *now != remote;
+            *now = remote;
+            changed
+        });
+    }
+
+    /// Lets this remote in, also after a restart.
+    pub fn save_remote(&self, remote: Remote) -> Result<(), Error> {
+        // A crash can leave half of it, which lets nobody in.
+        fs::write(remote_file(), serde_json::to_vec(&remote)?)?;
+        self.set_remote(Some(remote));
+        Ok(())
+    }
+
+    /// Lets only this computer in. An error means that the saved setting is still there for the next start.
+    pub fn forget_remote(&self) -> io::Result<()> {
+        self.set_remote(None);
+        fs::remove_file(remote_file()).or_else(|e| match e.kind() {
+            io::ErrorKind::NotFound => Ok(()),
+            _ => Err(e),
+        })
+    }
+
+    /// Ends when the device is revoked, or when remote access is turned off or changed.
+    pub async fn ended(&self, device: &Device) {
+        let mut remote = self.remote.subscribe();
+        if remote.borrow_and_update().is_none() {
+            return;
+        }
+        tokio::select! {
+            () = device.revoked() => {}
+            _ = remote.changed() => {}
         }
     }
 
