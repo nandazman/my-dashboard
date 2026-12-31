@@ -154,9 +154,9 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
 .zoom { position: absolute; left: 0.75rem; bottom: 0.75rem; display: flex; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); cursor: default; }
 .zoom .btn { height: 1.9rem; min-width: 1.9rem; padding: 0 0.55rem; color: var(--muted); font-weight: 400; }
 
-#keys { position: fixed; inset: auto auto 3.8rem 0.8rem; margin: 0; width: 20rem; padding: 0.9rem 1.1rem; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--text); box-shadow: 0 8px 28px #0003; }
+#keys { position: fixed; inset: auto auto 3.8rem 0.8rem; margin: 0; width: 20rem; max-height: calc(100dvh - 4.6rem); overflow: auto; padding: 0.9rem 1.1rem; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--text); box-shadow: 0 8px 28px #0003; }
 #keys h2 { margin-bottom: 0.4rem; font-size: 1rem; font-weight: 600; }
-#keys dl { margin: 0; display: grid; grid-template-columns: 1fr auto; gap: 0.25rem; } #keys dt { color: var(--muted); } #keys dd { margin: 0; }
+#keys dl { margin: 0; display: grid; grid-template-columns: 1fr auto; gap: 0.25rem; } #keys dt { color: var(--muted); } #keys dd { margin: 0; } #keys p { margin-top: 0.6rem; color: var(--muted); font-size: 0.93rem; }
 
 .toast { position: fixed; inset: auto auto 1.5rem 50%; margin: 0; border: 0; display: flex; align-items: center; gap: 1rem; min-height: 2.6rem; max-width: calc(100vw - 2rem); padding: 0.3rem 1rem; border-radius: 8px; background: var(--text); color: var(--bg); transform: translate(-50%, 0); transition: transform 240ms var(--ease-out), opacity 240ms var(--ease-out), visibility 240ms; }
 .toast:not(:popover-open) { display: none; }
@@ -213,6 +213,8 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
     hide: '<path d="M2 2l12 12M6.3 4A6.6 6.6 0 0 1 8 3.8c3.6 0 6 4.2 6 4.2a11 11 0 0 1-1.7 2.2M4.2 5.3A11 11 0 0 0 2 8s2.4 4.2 6 4.2c1 0 1.9-.3 2.7-.7"/>',
     close: '<path d="m4 4 8 8M12 4l-8 8"/>', left: '<path d="m10 4-4 4 4 4"/>', right: '<path d="m6 4 4 4-4 4"/>',
     file: '<path d="M4 2h5l3 3v9H4zM9 2v3h3"/>', chev: '<path d="m4 6 4 4 4-4"/>',
+    columns: '<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M8 3v10"/>', rows: '<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2 8h12"/>',
+    zoom: '<path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9"/>',
   };
   function icon(name, className = '') {
     const box = document.createElement('template');
@@ -276,7 +278,8 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
   document.body.insertAdjacentHTML('beforeend', `<div id="keys" popover><h2>Keyboard</h2><dl>
     <dt>Next, previous</dt><dd><kbd>J</kbd> <kbd>K</kbd></dd><dt>Step through side panel</dt><dd><kbd>←</kbd> <kbd>→</kbd> or <kbd>J</kbd> <kbd>K</kbd></dd><dt>Open or close</dt><dd><kbd>Enter</kbd> <kbd>Esc</kbd></dd>
     <dt>Switch view</dt><dd><kbd>V</kbd></dd><dt>Fit canvas</dt><dd><kbd>F</kbd></dd><dt>Zoom canvas</dt><dd><kbd>+</kbd> <kbd>−</kbd> or <kbd>Ctrl</kbd> scroll</dd><dt>Pan canvas</dt><dd>Drag or arrow keys</dd>
-    <dt>Search skills</dt><dd><kbd>/</kbd></dd><dt>New session</dt><dd><kbd>N</kbd></dd><dt>Terminal here</dt><dd><kbd>T</kbd></dd><dt>Hide session</dt><dd><kbd>H</kbd></dd><dt>Terminal to reply box</dt><dd><kbd>F6</kbd></dd></dl></div>
+    <dt>Search skills</dt><dd><kbd>/</kbd></dd><dt>New session</dt><dd><kbd>N</kbd></dd><dt>Terminal here</dt><dd><kbd>T</kbd></dd><dt>Hide session</dt><dd><kbd>H</kbd></dd><dt>Terminal to reply box</dt><dd><kbd>F6</kbd></dd><dt>Split right, down</dt><dd><kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>+</kbd> or <kbd>−</kbd></dd><dt>Move between panes</dt><dd><kbd>Alt</kbd> <kbd>←</kbd> <kbd>↑</kbd> <kbd>↓</kbd> <kbd>→</kbd></dd><dt>Close pane, in the desktop app</dt><dd><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>W</kbd></dd></dl>
+    <p>In a normal browser window, Ctrl+Shift+W closes the whole window, and a page cannot prevent that. Use the × of the pane there. Nothing is lost: the terminals and tabs stay on the server.</p></div>
   <div class="toast off" id="toast" role="status" popover="manual"><p></p><button type="button" id="undo" data-test-id="toast-undo">Undo</button></div>`);
   $('.skip').onclick = (e) => { e.preventDefault(); $('#body').focus(); };
 
@@ -350,8 +353,8 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
     return li;
   }
 
-  // sessions: from /api/runs. open: ids the page shows now, so a finished one among them is seen.
-  function live(sessions, open = new Set(), current = null) {
+  // sessions: from /api/runs. open: ids the page shows now, so a finished one among them is seen. tabOf: the name of its tab.
+  function live(sessions, open = new Set(), current = null, tabOf = () => null) {
     const worked = readWorked(), now = Date.now(), rows = [];
     for (const s of sessions) {
       const runs = s.terminal?.exited === null, age = Math.max(0, now - (Date.parse(s.lastActivity) || 0));
@@ -384,7 +387,8 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
       button.title = name;
       put(sub.firstChild, STATES[state][0]);
       const folder = s.cwd?.split(/[\\/]/).filter(Boolean).pop() || s.project || 'no project';
-      put(sub.lastChild, [` · ${folder}`, agents.length && count(agents.length, 'sub-agent'), ageOf(age), !runs && 'view only'].filter(Boolean).join(' · '));
+      const tab = tabOf(s);
+      put(sub.lastChild, [` · ${folder}`, tab && tab !== folder && `tab ${tab}`, agents.length && count(agents.length, 'sub-agent'), ageOf(age), !runs && 'view only'].filter(Boolean).join(' · '));
       if (s.id === current) button.setAttribute('aria-current', 'true');
       else button.removeAttribute('aria-current');
       set(fold, { 'aria-label': `Sub-agents of ${name}` });
@@ -663,5 +667,5 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
     poll();
   }
 
-  return { $, $$, el, put, set, count, icon, mark, sync, md, live, onLive, toast, makePanel, makeCanvas, onKeys, walk, keyed: () => keyed };
+  return { $, $$, el, put, set, count, icon, mark, sync, md, live, working, onLive, toast, makePanel, makeCanvas, onKeys, walk, keyed: () => keyed };
 })();

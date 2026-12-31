@@ -262,6 +262,7 @@ fn opens_a_session_only_for_its_own_page_and_known_sessions() {
         "/nav.js",
         "/draw.js",
         "/md.js",
+        "/panes.js",
         "/term.js",
         "/vendor/xterm.js",
         "/vendor/xterm.css",
@@ -1200,6 +1201,45 @@ fn hides_sessions_for_every_client_and_after_a_restart() {
     assert!(hidden(&server).is_empty());
     // The log of a hidden session is not touched.
     assert!(home.0.join(".claude/projects/proj/s1.jsonl").exists());
+}
+
+#[test]
+fn keeps_the_layout_of_the_panes_behind_the_guards() {
+    let home = Home::new();
+    home.log("s1.jsonl", &[typed(home.path())]);
+    let url = "/api/layout";
+    let layout = |rev: u64| json!({ "rev": rev, "tabs": [] }).to_string();
+    {
+        let server = Server::start(&home, &[]);
+        let token = server.token();
+        assert_eq!(server.send("GET", url, &[], "").status, 405);
+        for (status, header) in [
+            (401, ("cookie", "")),
+            (403, ("x-open-token", "")),
+            (403, ("origin", "http://evil.example")),
+            (415, ("content-type", "text/plain")),
+        ] {
+            let reply = server.post(&token, url, &[header], &layout(0));
+            assert_eq!(reply.status, status, "{header:?}");
+        }
+        for bad in [
+            "null",
+            "{}",
+            r#"{"rev":-1,"tabs":[]}"#,
+            r#"{"rev":0,"tabs":[{"id":"t","name":"","root":{"id":"p"}}]}"#,
+            r#"{"rev":0,"tabs":[{"id":"t","name":"t","root":{"id":"C:\\x"}}]}"#,
+        ] {
+            assert_eq!(server.post(&token, url, &[], bad).status, 400, "{bad}");
+        }
+        let long = format!("{}{}", layout(0), " ".repeat(65 * 1024));
+        assert_eq!(server.post(&token, url, &[], &long).status, 413);
+        assert_eq!(server.json("/api/runs")["layout"]["rev"], 0);
+        assert_eq!(server.post(&token, url, &[], &layout(0)).status, 200);
+        // A window that has not read this change yet.
+        assert_eq!(server.post(&token, url, &[], &layout(0)).status, 409);
+    }
+    let server = Server::start(&home, &[]);
+    assert_eq!(server.json("/api/runs")["layout"]["rev"], 1);
 }
 
 #[test]

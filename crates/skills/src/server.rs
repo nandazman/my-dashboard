@@ -30,6 +30,10 @@ struct Row<'a> {
     skill: &'a Skill,
 }
 
+/// In the extensions of a request whose Host the server around this router has checked itself.
+#[derive(Clone)]
+pub struct HostChecked;
+
 /// The skills endpoints for the current user's home folder.
 pub fn router() -> Router {
     router_for(std::env::home_dir().expect("no home folder"))
@@ -56,7 +60,7 @@ async fn local_only(headers: HeaderMap, request: Request, next: Next) -> Respons
         .is_some_and(|(name, port)| {
             (name == "127.0.0.1" || name == "localhost") && port.parse::<u16>().is_ok()
         });
-    if !local {
+    if !local && request.extensions().get::<HostChecked>().is_none() {
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(request).await

@@ -16,7 +16,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{
-        Query, State,
+        Extension, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
@@ -34,7 +34,7 @@ use tokio::{
 use crate::{
     Error,
     asks::{self, Asks, Refused},
-    auth::{Access, same},
+    auth::{Access, Device, same},
     js, open_session,
     opencode_events::{self, Heard},
     runs::{self, Live},
@@ -631,6 +631,11 @@ impl Terminals {
         found.map(|t| t.cwd.clone())
     }
 
+    /// The ids of all that are listed, also of those that have ended.
+    pub fn ids(&self) -> HashSet<String> {
+        self.all().iter().map(|t| t.id.clone()).collect()
+    }
+
     /// The terminal whose claude has this secret.
     pub fn by_secret(&self, secret: &str) -> Option<Arc<Terminal>> {
         let own = |t: &Arc<Terminal>| t.secret.as_ref().is_some_and(|own| same(own, secret));
@@ -829,10 +834,11 @@ fn text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 async fn page_socket(
     State(app): State<Arc<Terminals>>,
     Query(query): Query<HashMap<String, String>>,
+    device: Option<Extension<Device>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if text(&headers, header::ORIGIN.as_str()) != app.origin {
+    if text(&headers, header::ORIGIN.as_str()) != crate::web::own_origin(&headers) {
         return (StatusCode::FORBIDDEN, "bad origin").into_response();
     }
     let protocols = text(&headers, header::SEC_WEBSOCKET_PROTOCOL.as_str());
@@ -849,7 +855,16 @@ async fn page_socket(
     upgrade
         .max_message_size(MAX_MESSAGE)
         .protocols(["terminal"])
-        .on_upgrade(move |socket| serve_client(terminal, socket, place, None, false))
+        .on_upgrade(move |socket| async move {
+            let served = serve_client(terminal, socket, place, None, false);
+            match device {
+                None => served.await,
+                Some(device) => tokio::select! {
+                    () = served => {}
+                    () = device.revoked() => {}
+                },
+            }
+        })
 }
 
 /// The first message of `dash`.

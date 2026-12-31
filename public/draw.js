@@ -673,5 +673,5 @@ const RunsDraw = (() => {
     if (isOpen(a) || a.status !== viewing.status) return details(a);
   }
 
-  return { MODES, panel, order, makeInside, updateInside, showAgent, makeHere, makeClose, makeId, toolName, openedOf, setup: (handlers) => { go = handlers; } };
+  return { MODES, panel, order, makeInside, updateInside, showAgent, makeHere, makeClose, makeConfirm, makeId, toolName, openedOf, setup: (handlers) => { go = handlers; } };
 })();

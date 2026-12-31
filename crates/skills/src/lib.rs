@@ -12,5 +12,5 @@ pub use inventory::{
 };
 pub use lines::each_line;
 pub use program::{program, program_on};
-pub use server::{router, router_for};
+pub use server::{HostChecked, router, router_for};
 pub use sync::{SkillSync, SyncReport};
