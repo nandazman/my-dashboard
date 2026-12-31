@@ -269,7 +269,7 @@ Steps 2 to 6 and the commands after them are for Windows. On Linux, use [the com
    setx AGENT_DASHBOARD_REMOTE_USER me@example.com
    ```
 
-4. Quit the app, stop the server (this ends its sessions, see [Stop](#stop)), and start the app from a new PowerShell, so that both see the settings.
+4. Quit the app, stop the server (this ends its sessions, see [Stop](#stop)), and start the app from a new PowerShell, so that both see the settings. `restart.ps1` in a new PowerShell does all three, and builds first. You do this once: later starts have the settings. After the restart, **Resume in terminal** continues a session.
 5. Let Tailscale pass requests on to the server. This stays on after a restart of the PC.
 
    ```powershell
@@ -300,6 +300,25 @@ tailscale serve --https=443 off
 [Environment]::SetEnvironmentVariable("AGENT_DASHBOARD_REMOTE_HOST", $null, "User")
 [Environment]::SetEnvironmentVariable("AGENT_DASHBOARD_REMOTE_USER", $null, "User")
 ```
+
+### Open it from another computer
+
+The other computer, for example a laptop, needs only Tailscale and a browser. It does not need this repository or the server.
+
+1. Install Tailscale on it and sign in with the same login. On Windows, see [Requirements](#requirements). On Arch or CachyOS:
+
+   ```sh
+   sudo pacman -S tailscale
+   sudo systemctl enable --now tailscaled
+   sudo tailscale up
+   ```
+
+2. On the PC that runs the server, make a login link with `--remote-link`, as in step 6.
+3. Open that link in the browser of the other computer within 10 minutes. After that, open `https://` and the name of the PC, with no link.
+
+The tabs, panes and terminals are the same on every device. Each device chooses which tab it shows. A terminal that two devices show has one size: that of the last one that typed or resized.
+
+To reach the dashboard of the laptop as well, run a server on the laptop and set it up the same way. It has its own name, links and tabs.
 
 ### Tailscale on Linux
 
