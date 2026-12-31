@@ -18,12 +18,14 @@ The first release, planned as 1.0.0.
 - Resume a recorded session, or copy its resume command.
 - Stop the main chat or a sub-agent, and close a session or a shell.
 - Hide sessions from the list without deleting them.
+- Group the session list by status or by terminal tab. The choice is remembered on each device.
 - `dash` command that starts an agent in your own terminal and connects it to the dashboard.
 
 #### Terminals
 
 - Terminals in the browser, with tabs and split panes. The server keeps the layout, so every window shows the same one.
 - "Terminal here" opens a shell in the folder of a session.
+- Tabs and split panes come back after a restart of the server. Claude Code, Codex and opencode resume their session, and shells start fresh.
 - Scrollback is kept across reconnects, with touch and Shift+wheel scrolling.
 
 #### Session details
@@ -45,3 +47,6 @@ The first release, planned as 1.0.0.
 
 - The server listens on `127.0.0.1` only, and browsers log in with a single-use link.
 - Optional access from your phone through Tailscale, off by default, with a list of logged-in devices that you can revoke.
+- Tailscale page: turn `tailscale serve` on or off, check the setup, make a login link, and see which devices are connected and logged in.
+- QR code and copy button for the login link, a confirm step before revoke or turning serve off, and a host badge in the terminal bar.
+- Every page and browser tab title names the computer it comes from, with a `remote` mark on other devices.

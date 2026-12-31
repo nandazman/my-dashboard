@@ -1,9 +1,10 @@
-//! The two pages and the API of the Sessions page.
+//! The Sessions and Skills pages, the API of the Sessions page, and the guard in front of every address.
 
 use std::{
     collections::HashSet,
+    io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -33,7 +34,8 @@ use crate::{
     refs::{self, List},
     runs::{Histories, Live, Scan, Scanner, Session},
     stop,
-    terminals::{Start, Terminal, Terminals, Tool},
+    tailscale::{Seen, Visit},
+    terminals::{Saved, Start, Terminal, Terminals, Tool},
 };
 
 const MAX_BODY: usize = 64 * 1024;
@@ -65,9 +67,9 @@ pub struct Sessions {
 
 type App = Arc<Sessions>;
 type Pairs = Query<Vec<(String, String)>>;
-type Reply = (StatusCode, String);
+pub type Reply = (StatusCode, String);
 
-pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
+pub fn router(token: String, terminals: Arc<Terminals>) -> (Arc<Sessions>, Router) {
     let home = std::env::home_dir().unwrap_or_default();
     // OPENCODE_DB_PATH replaces the database in tests.
     let db = std::env::var_os("OPENCODE_DB_PATH")
@@ -96,11 +98,13 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
     const SCRIPT: &str = "text/javascript; charset=utf-8";
     // Addresses of the removed pages.
     let moved = || any(|| async { (StatusCode::FOUND, [(header::LOCATION, "/")]) });
-    Router::new()
+    let router = Router::new()
         .route("/", get(sessions_page))
         .route(
             "/skills",
-            get(|| async { page(include_str!("../public/skills.html"), "") }),
+            get(|headers: HeaderMap| async move {
+                page(include_str!("../public/skills.html"), "", &headers)
+            }),
         )
         .route("/nav.js", asset(SCRIPT, include_str!("../public/nav.js")))
         .route(
@@ -151,7 +155,8 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
         .route(asks::HOOK_PATH, post(hold_prompt))
         .route("/api/open-folder", any(post_folder))
         .route("/api/open-file", any(post_file))
-        .with_state(app)
+        .with_state(app.clone());
+    (app, router)
 }
 
 pub struct Gate {
@@ -159,11 +164,12 @@ pub struct Gate {
     pub access: Arc<Access>,
     /// None if only this computer may come in.
     pub remote: Option<Remote>,
+    pub seen: Arc<Seen>,
 }
 
 /// Whether `tailscale serve` or another proxy passed this request on. serve always sets X-Forwarded-Host,
 /// and removes the Tailscale-User-* headers that the client sent.
-fn proxied(headers: &HeaderMap) -> bool {
+pub fn proxied(headers: &HeaderMap) -> bool {
     headers.keys().map(HeaderName::as_str).any(|name| {
         name == "forwarded" || name.starts_with("x-forwarded-") || name.starts_with("tailscale-")
     })
@@ -188,7 +194,11 @@ pub async fn guard(State(gate): State<Arc<Gate>>, mut request: Request, next: Ne
     let mut response = match admit(&gate, &request, api) {
         Ok(None) => next.run(request).await,
         Ok(Some(device)) => {
+            let visit = Visit::note(&gate.seen, request.headers(), &device);
             let extensions = request.extensions_mut();
+            if let Some(visit) = visit {
+                extensions.insert(visit);
+            }
             extensions.insert(device.clone());
             extensions.insert(skills::HostChecked);
             tokio::select! {
@@ -339,11 +349,29 @@ fn not_logged_in(api: bool, remote: bool) -> Response {
     (StatusCode::UNAUTHORIZED, uncached, headers, html).into_response()
 }
 
-async fn sessions_page(State(app): State<App>) -> Response {
-    page(include_str!("../public/index.html"), &app.token)
+async fn sessions_page(State(app): State<App>, headers: HeaderMap) -> Response {
+    page(include_str!("../public/index.html"), &app.token, &headers)
 }
 
-fn page(html: &str, token: &str) -> Response {
+/// The name of this computer. The same dashboard can be open for several computers, so every page shows it.
+static HOST: LazyLock<String> = LazyLock::new(|| {
+    // ponytail: Windows cuts this one after 15 characters. GetComputerNameExW has the whole name.
+    let name = if cfg!(windows) {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    } else {
+        std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default()
+    };
+    // It goes into the HTML.
+    let plain = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let name: String = name.trim().chars().take_while(plain).collect();
+    match name.as_str() {
+        "" => "this computer".into(),
+        name => name.to_ascii_lowercase(),
+    }
+});
+
+/// `asked` holds the headers of the request.
+pub fn page(html: &str, token: &str, asked: &HeaderMap) -> Response {
     let Ok(nonce) = crate::new_token() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -358,19 +386,67 @@ fn page(html: &str, token: &str) -> Response {
         (header::CACHE_CONTROL, "no-store"),
         (header::CONTENT_SECURITY_POLICY, &policy),
     ];
+    let os = match std::env::consts::OS {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    let (flag, remote) = if proxied(asked) {
+        (r#"<span class="flag">remote</span>"#, " (remote)")
+    } else {
+        ("", "")
+    };
+    let host = &*HOST;
+    let badge = format!(r#"<span class="host" translate="no"><span>{host} · {os}</span>{flag}</span>"#);
     let html = html
         .replace("{{NONCE}}", &nonce)
+        .replacen("{{HOST}}", &format!("{host}{remote}"), 1)
+        .replacen("{{HOST_BADGE}}", &badge, 1)
         .replacen("{{OS}}", std::env::consts::OS, 1)
         .replacen("{{OPEN_TOKEN}}", token, 1);
     (headers, html).into_response()
 }
 
 /// Runs file and database work outside the threads that serve requests.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tokio::task::spawn_blocking(work).await.ok()
 }
 
 impl Sessions {
+    /// Opens again what ran in the panes when the last server ended, in the same places. A pane whose
+    /// program cannot be opened again stays as an empty one.
+    // ponytail: one after the other, before the first request. A program that hangs at its start holds the page up.
+    pub async fn reopen(self: &Arc<Self>) {
+        let layouts = || self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let placed = layouts().terminals();
+        let mut saved = self.terminals.saved();
+        saved.retain(|old| placed.contains(&old.id));
+        let mut lost = HashSet::new();
+        if !saved.is_empty() {
+            let live = self.live.run().await;
+            let known = Arc::new(live.clone().unwrap_or_default());
+            let sessions = self.recorded_sessions(known).await;
+            let mut used = HashSet::new();
+            for old in saved {
+                let twice = old.session.clone().is_some_and(|id| !used.insert(id));
+                let start = match start_again(&old, &sessions, live.as_ref()) {
+                    _ if twice => Err("another pane has its session".into()),
+                    start => start,
+                };
+                let opened = match start {
+                    Ok(start) => self.terminals.start_as(old.id.clone(), start).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = opened {
+                    let name = old.tool.name();
+                    let _ = writeln!(std::io::stderr(), "A pane of {name} is empty now: {e}.");
+                    lost.insert(old.id);
+                }
+            }
+        }
+        layouts().reopened(&self.terminals.ids(), &lost);
+    }
+
     /// Claude Code only.
     async fn scan(self: &Arc<Self>) -> Scan {
         let live = self.live.read().await;
@@ -685,7 +761,7 @@ async fn file(State(app): State<App>, query: Pairs) -> Response {
 }
 
 /// Every POST address starts a program, so every check must pass before the body is read.
-async fn guarded(
+pub async fn guarded(
     token: &str,
     method: Method,
     headers: &HeaderMap,
@@ -722,7 +798,7 @@ async fn guarded(
     serde_json::from_slice(&bytes).or_else(|_| fail(StatusCode::BAD_REQUEST, "Bad JSON."))
 }
 
-fn answer((status, message): Reply) -> Response {
+pub fn answer((status, message): Reply) -> Response {
     // An unread body would otherwise keep the connection busy.
     let headers = [(header::CONNECTION, "close")];
     (status, headers, Json(json!({ "message": message }))).into_response()
@@ -1154,6 +1230,35 @@ fn picked_folder(app: &App, dir: &str) -> Result<String, Reply> {
     }
 }
 
+/// An error if nothing is recorded of its session, or if that may still run outside this server.
+fn start_again(
+    old: &Saved,
+    sessions: &[Session],
+    live: Option<&Live>,
+) -> Result<Start, crate::Error> {
+    if old.tool == Tool::Shell {
+        return Start::fresh(old.tool, "", old.cwd.clone());
+    }
+    let id = old.session.as_deref().ok_or("nothing is recorded yet")?;
+    // One that was not used for a day is not listed.
+    let listed = sessions.iter().find(|s| s.id == id);
+    if may_run(old.tool, id, listed.map(|s| s.status), live) {
+        return Err("its session may still run outside the dashboard".into());
+    }
+    let cwd = listed.and_then(|s| s.cwd.clone());
+    let start = Start::resume(old.tool, id, cwd.unwrap_or_else(|| old.cwd.clone()));
+    start.ok_or_else(|| "its session cannot be resumed".into())
+}
+
+/// Claude Code tells which sessions are open. Without that, and for the others, a session may run unless the
+/// logs say that it is idle, as for the Resume button (public/draw.js).
+fn may_run(tool: Tool, id: &str, status: Option<&str>, live: Option<&Live>) -> bool {
+    match live.filter(|_| tool == Tool::Claude) {
+        Some(live) => live.contains_key(id),
+        None => status.is_some_and(|status| status != "idle"),
+    }
+}
+
 /// Only the id comes from the request: the program and the folder are those of the listed session.
 async fn resume_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
     let fail = |status, message: &str| Err((status, message.to_string()));
@@ -1219,5 +1324,33 @@ async fn open_file(app: &App, body: &Value) -> Reply {
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Could not open the browser: {e}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runs::Open;
+
+    #[test]
+    fn a_session_that_may_run_elsewhere_is_not_opened_again() {
+        let open = Open {
+            status: "idle".into(),
+            waiting_for: String::new(),
+            pids: vec![1],
+        };
+        let live = Live::from([("open".to_string(), open)]);
+        let (claude, codex) = (Tool::Claude, Tool::Codex);
+        // Claude Code knows, also of one that worked a moment ago, or that waits for an answer.
+        assert!(may_run(claude, "open", Some("idle"), Some(&live)));
+        assert!(!may_run(claude, "ended", Some("active"), Some(&live)));
+        assert!(!may_run(claude, "ended", Some("waiting"), Some(&live)));
+        // Nobody tells, so the logs count.
+        for (tool, live) in [(claude, None), (codex, Some(&live))] {
+            assert!(may_run(tool, "ended", Some("active"), live));
+            assert!(may_run(tool, "ended", Some("waiting"), live));
+            assert!(!may_run(tool, "ended", Some("idle"), live));
+            assert!(!may_run(tool, "ended", None, live));
+        }
     }
 }

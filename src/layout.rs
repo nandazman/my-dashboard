@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeSet, HashSet},
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,17 @@ impl Node {
                 terminal: Some(id), ..
             } if !known.contains(&id) => None,
             pane => Some(pane),
+        }
+    }
+
+    /// Calls `see` with what each pane shows.
+    fn each(&mut self, see: &mut impl FnMut(&mut Option<String>)) {
+        match self {
+            Self::Split { a, b, .. } => {
+                a.each(see);
+                b.each(see);
+            }
+            Self::Pane { terminal, .. } => see(terminal),
         }
     }
 
@@ -129,6 +140,13 @@ impl Layout {
     }
 }
 
+/// Through a second file, so that a crash cannot leave half of it.
+pub fn write(file: &Path, value: &impl Serialize) -> io::Result<()> {
+    let draft = file.with_extension("new");
+    fs::write(&draft, serde_json::to_vec(value)?)?;
+    fs::rename(&draft, file)
+}
+
 pub enum Unsaved {
     /// Another window was first.
     Stale,
@@ -154,6 +172,30 @@ impl Layouts {
         self.now.clone()
     }
 
+    /// The terminals that have a pane.
+    pub fn terminals(&self) -> HashSet<String> {
+        let mut found = HashSet::new();
+        for tab in &mut self.now().tabs {
+            tab.root
+                .each(&mut |terminal| found.extend(terminal.clone()));
+        }
+        found
+    }
+
+    /// After a restart: only the panes of `known` terminals and, as empty ones, those of `lost` terminals.
+    /// Saved only if there are such: a server on another port, which has none, must not empty the shared file.
+    pub fn reopened(&mut self, known: &HashSet<String>, lost: &HashSet<String>) {
+        self.now = self.now().keep(&(known | lost));
+        for tab in &mut self.now.tabs {
+            tab.root
+                .each(&mut |terminal| *terminal = terminal.take().filter(|id| !lost.contains(id)));
+        }
+        if !lost.is_empty() {
+            // If this fails, the next change saves it.
+            let _ = write(&self.file, &self.now);
+        }
+    }
+
     /// Changes nothing if it cannot be saved. `next.rev` is that of the layout which was changed.
     pub fn set(&mut self, next: Layout, known: &HashSet<String>) -> Result<(), Unsaved> {
         if next.rev != self.now.rev {
@@ -164,13 +206,7 @@ impl Layouts {
         }
         let mut next = next.keep(known);
         next.rev += 1;
-        let save = || {
-            // Through a second file, so that a crash cannot leave half of it.
-            let draft = self.file.with_extension("new");
-            fs::write(&draft, serde_json::to_vec(&next)?)?;
-            fs::rename(&draft, &self.file)
-        };
-        save().map_err(Unsaved::File)?;
+        write(&self.file, &next).map_err(Unsaved::File)?;
         self.now = next;
         Ok(())
     }
@@ -234,8 +270,18 @@ mod tests {
         assert_eq!(kept["tabs"][0]["root"], right);
         let kept = json!(all.clone().keep(&known(&["x"])));
         assert_eq!(kept["tabs"][0]["root"]["b"], empty);
-        assert_eq!(json!(all.keep(&known(&[])))["tabs"], json!([]));
+        assert_eq!(json!(all.clone().keep(&known(&[])))["tabs"], json!([]));
         let unfilled = layout(empty.clone()).unwrap().keep(&known(&[]));
         assert_eq!(json!(unfilled)["tabs"][0]["root"], empty);
+
+        // After a restart that could not reopen "y".
+        let mut layouts = Layouts {
+            file: PathBuf::new(),
+            now: all,
+        };
+        assert_eq!(layouts.terminals(), known(&["x", "y"]));
+        layouts.reopened(&known(&[]), &known(&["y"]));
+        let blank = split(0.3, pane("2", Value::Null), empty);
+        assert_eq!(json!(layouts.now())["tabs"][0]["root"], blank);
     }
 }

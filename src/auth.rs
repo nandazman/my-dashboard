@@ -122,6 +122,7 @@ pub fn same(a: &str, b: &str) -> bool {
 }
 
 /// Who may come in through `tailscale serve`.
+#[derive(Clone)]
 pub struct Remote {
     /// The name of this computer in the tailnet.
     pub host: String,

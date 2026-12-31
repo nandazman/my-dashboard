@@ -29,6 +29,7 @@ mod refs;
 mod runs;
 mod session;
 mod stop;
+mod tailscale;
 mod terminals;
 mod web;
 
@@ -136,7 +137,12 @@ For a new link: agent-dashboard-rs --link",
         let _ = writeln!(io::stderr(), "Remote access is off: {e}.");
         None
     });
-    let router = web::router(token, terminals.clone())
+    let (sessions, router) = web::router(token, terminals.clone());
+    let seen = Arc::new(tailscale::Seen::default());
+    let own = new_token()?;
+    let tailscale = tailscale::router(own, port, access.clone(), remote.clone(), seen.clone());
+    let router = router
+        .merge(tailscale)
         .merge(skills::router())
         .merge(terminals::router(terminals.clone()))
         .layer(middleware::from_fn_with_state(
@@ -144,11 +150,19 @@ For a new link: agent-dashboard-rs --link",
                 port,
                 access,
                 remote,
+                seen,
             }),
             web::guard,
         ));
     tokio::select! {
-        _ = accept(listener, router) => {}
+        _ = async {
+            // Until this is done, clients wait.
+            sessions.reopen().await;
+            tokio::select! {
+                _ = accept(listener, router) => {}
+                _ = terminals.keep_saved() => {}
+            }
+        } => {}
         result = stop_requested() => {
             result?;
             terminals.close().await;
