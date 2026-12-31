@@ -456,6 +456,7 @@ RunsDraw.setup({
     if (button !== document.body) $('#body').scrollTop += button.getBoundingClientRect().top - top;
   },
   again: (id) => newSession(id),
+  here: terminalHere,
   stop: (id, agent) => stopWork(id, agent).then(toast),
   close: closeSession,
   resume: resumeSession,
@@ -482,6 +483,18 @@ async function resumeSession(session) {
     const { terminal } = await post('/api/open-session', { session, resume: true });
     await showStarted(terminal);
   } catch (e) { toast(`Not resumed. ${e.message}`); }
+}
+
+// The server looks up the folder by the id. The logs do not have a session that only runs here.
+let startingHere = false;
+async function terminalHere(s) {
+  if (startingHere) return;
+  startingHere = true;
+  try {
+    const { terminal } = await post('/api/open-session', { tool: 'shell', ...(s.terminal ? { terminal: s.terminal.id } : { session: s.id }) });
+    await showStarted(terminal);
+  } catch (e) { toast(`No terminal opened. ${e.message}`); }
+  startingHere = false;
 }
 
 async function closeSession(s) {
@@ -660,6 +673,7 @@ Dash.onKeys(panel, (key, e) => {
   if (key === 'j' || key === 'k') Dash.walk($$('.open'), key === 'j' ? 1 : -1);
   else if (key === 'v' && openId) change(() => modes.set(openId, MODES[(MODES.indexOf(mode) + 1) % MODES.length]));
   else if (key === 'n') newSession();
+  else if (key === 't' && current()) { if (!e.repeat) terminalHere(current()); }
   else if (key === 'h' && (focused || openId)) toggleHidden(focused || openId);
   else if (key === '/') location.href = '/skills#search';
   else if (key === 'Escape' && openId) openSession(openId);

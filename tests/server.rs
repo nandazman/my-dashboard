@@ -316,6 +316,27 @@ async fn linux_terminal_accepts_input_resizes_and_closes() {
     assert_eq!(server.close(&server.terminal), 404);
 }
 
+#[tokio::test]
+async fn a_shell_beside_a_terminal_closes_and_leaves_that_running() {
+    let mut server = Server::start();
+    let source = server.terminal.clone();
+    let body = json!({ "tool": "shell", "terminal": source });
+    let (status, body) = server.post("/api/open-session", body);
+    assert_eq!(status, 200, "{body}");
+    server.terminal = body["terminal"].as_str().unwrap().into();
+    let mut shell = server.attach().await;
+    send_line(&mut shell, if cfg!(windows) { "cd" } else { "pwd" }).await;
+    let folder = server.home.file_name().unwrap().to_str().unwrap();
+    read_until(&mut shell, folder).await;
+    assert_eq!(server.close(&server.terminal), 200);
+    read_text(&mut shell, "exit 0").await;
+    assert_eq!(server.close(&server.terminal), 404);
+    server.terminal = source;
+    let mut socket = server.attach().await;
+    send_line(&mut socket, "echo al''ive").await;
+    read_until(&mut socket, if cfg!(windows) { "al''ive" } else { "alive" }).await;
+}
+
 /// Silent clients keep their place only until the second ping.
 #[cfg(windows)]
 #[tokio::test]
@@ -719,7 +740,16 @@ async fn closes_a_session_with_all_it_started() {
     let running = start_apart(&mut socket).await;
     let shell = server.open_tool("shell").unwrap();
     let kept = server.open().unwrap();
-    assert_eq!((server.close(&shell), server.close("x")), (404, 404));
+    assert_eq!(server.close("x"), 404);
+    // A shell closes in the same way, and only that shell.
+    let session = std::mem::replace(&mut server.terminal, shell.clone());
+    let mut own = server.attach().await;
+    let started = start_apart(&mut own).await;
+    assert_eq!(server.close(&shell), 200);
+    assert!(!started() && running());
+    read_text(&mut own, "exit 0").await;
+    assert_eq!(server.close(&shell), 404);
+    server.terminal = session;
     // Its log looks as if it and a sub-agent work.
     let rows = server.sessions();
     let id = rows
@@ -749,9 +779,8 @@ async fn closes_a_session_with_all_it_started() {
         (&closed["status"], &closed["terminal"]["exited"]),
         (&json!("idle"), &json!(0))
     );
-    for id in [&shell, &kept] {
-        assert_eq!(row(id)["terminal"]["exited"], Value::Null);
-    }
+    assert_eq!(row(&shell)["terminal"]["exited"], 0);
+    assert_eq!(row(&kept)["terminal"]["exited"], Value::Null);
     server.terminal = kept;
     let mut socket = server.attach().await;
     send_line(&mut socket, "echo al^ive").await;

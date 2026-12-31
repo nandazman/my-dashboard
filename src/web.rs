@@ -781,19 +781,23 @@ async fn post_close(
     })
 }
 
-/// Ends Claude, Codex or opencode in a terminal of this server. It is named by terminal, not by session:
+/// Ends the program in a terminal of this server. It is named by terminal, not by session:
 /// Claude Code can go on to another session in the same terminal.
 async fn close_session(app: &App, body: &Value) -> Reply {
     let terminal = app
         .terminals
         .running(body["terminal"].as_str().unwrap_or(""));
-    let Some(terminal) = terminal.filter(|t| t.tool != Tool::Shell) else {
+    let Some(terminal) = terminal else {
         let message = "That session does not run in this app.";
         return (StatusCode::NOT_FOUND, message.into());
     };
+    let closed = match terminal.tool {
+        Tool::Shell => "Shell closed.",
+        _ => "Session closed.",
+    };
     // On its own, so that a page that goes away does not leave it half closed.
     match tokio::spawn(async move { terminal.end().await }).await {
-        Ok(true) => (StatusCode::OK, "Session closed.".into()),
+        Ok(true) => (StatusCode::OK, closed.into()),
         Ok(false) => {
             let message = "It did not end. Try again, or end it in its terminal.";
             (StatusCode::INTERNAL_SERVER_ERROR, message.into())
@@ -980,7 +984,14 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
         let message = format!("The prompt is over {MAX_PROMPT} characters.");
         return fail(StatusCode::PAYLOAD_TOO_LARGE, &message);
     }
-    let cwd = if let Some(dir) = body["folder"].as_str() {
+    // "Terminal here": the folder is that of the named terminal, whatever else the request names.
+    let beside = body["terminal"].as_str().filter(|_| tool == Tool::Shell);
+    let cwd = if let Some(id) = beside {
+        let Some(cwd) = app.terminals.folder(id) else {
+            return fail(StatusCode::NOT_FOUND, "Unknown terminal.");
+        };
+        cwd
+    } else if let Some(dir) = body["folder"].as_str() {
         picked_folder(app, dir)?
     } else {
         // The folder comes from the logs, by session id.

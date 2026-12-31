@@ -276,7 +276,7 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
   document.body.insertAdjacentHTML('beforeend', `<div id="keys" popover><h2>Keyboard</h2><dl>
     <dt>Next, previous</dt><dd><kbd>J</kbd> <kbd>K</kbd></dd><dt>Step through side panel</dt><dd><kbd>←</kbd> <kbd>→</kbd> or <kbd>J</kbd> <kbd>K</kbd></dd><dt>Open or close</dt><dd><kbd>Enter</kbd> <kbd>Esc</kbd></dd>
     <dt>Switch view</dt><dd><kbd>V</kbd></dd><dt>Fit canvas</dt><dd><kbd>F</kbd></dd><dt>Zoom canvas</dt><dd><kbd>+</kbd> <kbd>−</kbd> or <kbd>Ctrl</kbd> scroll</dd><dt>Pan canvas</dt><dd>Drag or arrow keys</dd>
-    <dt>Search skills</dt><dd><kbd>/</kbd></dd><dt>New session</dt><dd><kbd>N</kbd></dd><dt>Hide session</dt><dd><kbd>H</kbd></dd><dt>Terminal to reply box</dt><dd><kbd>F6</kbd></dd></dl></div>
+    <dt>Search skills</dt><dd><kbd>/</kbd></dd><dt>New session</dt><dd><kbd>N</kbd></dd><dt>Terminal here</dt><dd><kbd>T</kbd></dd><dt>Hide session</dt><dd><kbd>H</kbd></dd><dt>Terminal to reply box</dt><dd><kbd>F6</kbd></dd></dl></div>
   <div class="toast off" id="toast" role="status" popover="manual"><p></p><button type="button" id="undo" data-test-id="toast-undo">Undo</button></div>`);
   $('.skip').onclick = (e) => { e.preventDefault(); $('#body').focus(); };
 

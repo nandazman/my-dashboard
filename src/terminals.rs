@@ -625,6 +625,12 @@ impl Terminals {
         self.all().into_iter().find(|t| t.id == id && t.running())
     }
 
+    /// The folder in which a listed terminal was started, also if it has ended.
+    pub fn folder(&self, id: &str) -> Option<String> {
+        let found = self.all().into_iter().find(|t| t.id == id);
+        found.map(|t| t.cwd.clone())
+    }
+
     /// The terminal whose claude has this secret.
     pub fn by_secret(&self, secret: &str) -> Option<Arc<Terminal>> {
         let own = |t: &Arc<Terminal>| t.secret.as_ref().is_some_and(|own| same(own, secret));

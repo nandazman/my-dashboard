@@ -1254,6 +1254,69 @@ fn passes_the_prompt_to_the_command_as_one_argument() {
 }
 
 #[test]
+fn terminal_here_starts_a_shell_in_the_folder_that_the_server_knows() {
+    let home = Home::new();
+    for name in ["one", "two"] {
+        fs::create_dir_all(home.0.join(name)).unwrap();
+    }
+    let (one, two) = (home.0.join("one"), home.0.join("two"));
+    let (one, two) = (one.to_str().unwrap(), two.to_str().unwrap());
+    home.log("s1.jsonl", &[typed(one)]);
+    home.log("s2.jsonl", &[typed(two)]);
+    let (echo, out) = (home.put("echo.js", ECHO), home.0.join("out.json"));
+    let command = json!([node(), echo, out]).to_string();
+    let server = Server::start(&home, &[("OPEN_SESSION_CMD", &command)]);
+    let (token, url) = (server.token(), "/api/open-session");
+    let start = |body: Value| {
+        let _ = fs::remove_file(&out);
+        let reply = server.post(&token, url, &[], &body.to_string());
+        assert_eq!(reply.status, 200, "{}", reply.text);
+        let terminal = serde_json::from_str::<Value>(&reply.text).unwrap()["terminal"].take();
+        (terminal, wait_for(&out).unwrap())
+    };
+    let (source, _) = start(json!({ "prompt": "hi", "session": "s1" }));
+    // The other paths and the command line in the request change nothing.
+    let (shell, ran) = start(json!({
+        "tool": "shell", "terminal": source, "session": "s2", "folder": two, "cwd": two,
+        "args": ["x"], "command": "calc.exe", "prompt": "x",
+    }));
+    assert_eq!((&ran["cwd"], &ran["args"]), (&json!(one), &json!([])));
+    // Also beside a shell, which has no recorded session.
+    let (_, ran) = start(json!({ "tool": "shell", "terminal": shell }));
+    assert_eq!(ran["cwd"], one);
+    let (_, ran) = start(json!({ "tool": "shell", "session": "s2", "cwd": one }));
+    assert_eq!((&ran["cwd"], &ran["args"]), (&json!(two), &json!([])));
+
+    let _ = fs::remove_file(&out);
+    let good = json!({ "tool": "shell", "terminal": source }).to_string();
+    assert_eq!(server.send("GET", url, &[], "").status, 405);
+    for (status, header) in [
+        (401, ("cookie", "")),
+        (403, ("x-open-token", "")),
+        (403, ("origin", "http://evil.example")),
+        (415, ("content-type", "text/plain")),
+    ] {
+        let reply = server.post(&token, url, &[header], &good);
+        assert_eq!(reply.status, status, "{header:?}");
+    }
+    for bad in [
+        json!({ "tool": "shell", "terminal": "nope", "session": "s1" }),
+        json!({ "tool": "shell", "terminal": one }),
+        json!({ "tool": "shell", "terminal": "" }),
+        json!({ "tool": "shell", "session": "nope" }),
+        json!({ "tool": "shell", "session": one }),
+        json!({ "tool": "shell", "cwd": one }),
+        // Only a shell starts beside a terminal.
+        json!({ "tool": "claude", "prompt": "hi", "terminal": source }),
+    ] {
+        let reply = server.post(&token, url, &[], &bad.to_string());
+        assert_eq!(reply.status, 404, "{bad}");
+    }
+    sleep(Duration::from_millis(500));
+    assert!(!out.exists(), "nothing started");
+}
+
+#[test]
 fn starts_in_a_new_folder_only_after_it_was_picked() {
     let home = Home::new();
     // No session is known, so the list of the page is empty.

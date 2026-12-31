@@ -6,6 +6,7 @@ const TermView = (() => {
   #pane { --term: #0c0e10; grid-area: 2 / 3; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
   #pane > header { position: relative; display: flex; align-items: center; gap: 0.6rem 1rem; padding: 0.8rem 1rem; background: var(--surface); border-bottom: 1px solid var(--line); }
   #pane > header > div { min-width: 0; flex: 1; }
+  #pane > header > .shut { flex: none; }
   #pane > .toggle { align-self: flex-start; margin: 0.45rem 0.75rem; }
   #pane h2 { font-size: 1.14rem; line-height: 1.4; font-weight: 600; }
   #pane header p { display: flex; align-items: center; gap: 0.4rem; color: var(--muted); }
@@ -52,6 +53,8 @@ const TermView = (() => {
     .keys { display: grid; grid-template-columns: repeat(4, 1fr); } .keys .btn { height: 44px; min-width: 0; } .keys .btn.risk { margin: 0; }
     .keys .btn.stop { grid-column: 1 / -1; }
   }
+  /* The buttons go below the title, which would have no room beside them. */
+  @media (max-width: 30rem) { #pane > header { flex-wrap: wrap; } #pane > header > div:not(.shut) { flex-basis: calc(100% - 60px); } }
 ` }));
 
   // Loaded with the first terminal: the library is large.
@@ -96,8 +99,9 @@ const TermView = (() => {
   for (const mode of RunsDraw.MODES) {
     details.append(button('', mode[0].toUpperCase() + mode.slice(1), `terminal-view-${mode}`, () => go.details(mode)));
   }
+  const here = RunsDraw.makeHere('session-terminal-here');
   let shut = el('div'); // Close session, made again for each terminal
-  head.append(back, names, showDetails, shut);
+  head.append(back, names, showDetails, here, shut);
   const ask = el('p', 'ask');
   ask.setAttribute('role', 'status');
   // Not a .scroll: the screen itself never overflows, and overscroll-behavior would trap the
@@ -392,6 +396,7 @@ const TermView = (() => {
       put(title, about.title);
       put(tag, RunsDraw.toolName(s));
       sid.update(s);
+      here.update(s);
       showDetails.hidden = details.hidden = s.terminal.only;
       const [text, name] = STOP[s.terminal.tool] ?? [];
       stop.hidden = !text;
@@ -402,7 +407,7 @@ const TermView = (() => {
       document.body.classList.add('split');
       if (shown !== s.terminal.id) {
         reply.value = '';
-        const made = RunsDraw.makeClose('session-close');
+        const made = RunsDraw.makeClose('session-close', s.terminal.tool === 'shell');
         shut.replaceWith(made);
         shut = made;
         enter(s.terminal.id);
