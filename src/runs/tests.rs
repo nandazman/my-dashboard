@@ -1,5 +1,4 @@
 use std::{
-    path::Path,
     process::Command,
     time::{Duration, SystemTime},
 };
@@ -557,16 +556,19 @@ fn tells_when_the_main_chat_works_and_when_it_reads_a_report() {
 }
 
 #[test]
-fn builds_a_resume_command_that_is_safe_to_paste_into_powershell() {
+fn builds_a_resume_command_with_a_plain_id() {
     let claude = |id: &str, cwd| resume_command("claude", id, cwd);
-    assert_eq!(
-        claude("abc-123", Some(r"C:\My Code\app")).unwrap(),
-        r"Set-Location -LiteralPath 'C:\My Code\app'; claude --resume abc-123"
-    );
-    assert_eq!(
-        resume_command("opencode", "ses_A1", Some(r"C:\a")).unwrap(),
-        r"Set-Location -LiteralPath 'C:\a'; opencode --session ses_A1"
-    );
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            claude("abc-123", Some(r"C:\My Code\app")).unwrap(),
+            r"Set-Location -LiteralPath 'C:\My Code\app'; claude --resume abc-123"
+        );
+        assert_eq!(
+            resume_command("opencode", "ses_A1", Some(r"C:\a")).unwrap(),
+            r"Set-Location -LiteralPath 'C:\a'; opencode --session ses_A1"
+        );
+    }
     assert_eq!(claude("abc", None).unwrap(), "claude --resume abc");
     for id in [
         "",
@@ -580,6 +582,25 @@ fn builds_a_resume_command_that_is_safe_to_paste_into_powershell() {
     ] {
         assert_eq!(claude(id, None), None, "{id:?}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_copied_folder_stays_text_in_sh() {
+    let temp = Temp::new();
+    let dir = temp.0.join(r"a\'b $(echo bad); echo wrong");
+    fs::create_dir(&dir).unwrap();
+    let line = resume_command("opencode", "ses_1", dir.to_str()).unwrap();
+    let out = Command::new("/bin/sh")
+        .args(["-c", &format!("opencode() {{ pwd; echo \"$@\"; }}; {line}")])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("{}\n--session ses_1\n", dir.display())
+    );
+    assert_eq!(resume_command("claude", "abc", Some("/a\nb")), None);
 }
 
 #[cfg(windows)]
@@ -625,7 +646,7 @@ fn reads_git_bash_paths() {
     assert_eq!(native("/f/dir/x"), r"F:\dir\x");
     assert_eq!(native("/f"), r"F:\");
     assert_eq!(native("/foo/x"), r"\foo\x");
-    assert!(folder(Path::new("relative").to_str().unwrap()).is_none());
+    assert!(folder(std::path::Path::new("relative").to_str().unwrap()).is_none());
 }
 
 #[test]

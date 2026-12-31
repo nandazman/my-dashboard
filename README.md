@@ -1,16 +1,81 @@
 # Agent Dashboard
 
-One place for all your Claude Code and opencode sessions on a Windows PC. See what each session does, which one waits for you, and what it wrote. Start, reply to, stop and close sessions. A small cat on the desktop shows when one needs you or has finished.
+One place for all your Claude Code, Codex and opencode sessions on Windows or Linux. See what each session does, which one waits for you, and what it wrote. Start, reply to, stop and close sessions. On Windows and Linux with X11 or XWayland, a small cat on the desktop shows when one needs you or has finished.
 
-It has three parts:
+It has three parts. The table shows the Windows executable paths.
 
 | Part | Program | What it does |
 | --- | --- | --- |
 | Desktop app | `app\target\release\agent-dashboard-app.exe` | The window, the tray icon, the cat and the notifications |
 | Server | `target\release\agent-dashboard-rs.exe` | Reads the session logs and runs the terminals. The app starts it for you |
-| `dash` | `target\release\dash.exe` | Starts Claude or opencode in your own terminal, but connected to the dashboard |
+| `dash` | `target\release\dash.exe` | Starts Claude, Codex or opencode in your own terminal, but connected to the dashboard |
 
-It runs on Windows only. The server listens on `127.0.0.1`, so only this PC can open it, not a phone or another computer. There is no ready-made download yet: you build it once, as below.
+The server listens on `127.0.0.1`, so only this PC can open it, not a phone or another computer. There is no ready-made download yet: you build it once, as below.
+
+## Requirements
+
+Install Git and Rust with Cargo to build the dashboard. Use the latest stable Rust toolchain.
+
+- **Linux** needs Rust 1.88 or newer, a C compiler, a linker and `xdg-open`. The setup script requires more than 4 GiB of available RAM. The optional desktop app needs [additional packages](app/README.md#linux).
+- **Windows x64** needs Rust 1.97 or newer (MSVC) for the desktop build, Microsoft C++ Build Tools with the Desktop development with C++ workload, and WebView2.
+
+To start agent sessions, install **at least one** of these command-line tools, put it on your PATH and sign in. Run the check for the tool you chose.
+
+| Agent | Version and requirements | Check |
+| --- | --- | --- |
+| opencode | Requires 2.x. We recommend 2.6.7 (tested) or newer within 2.x. The dashboard can still display version 1 history. | `opencode --version` |
+| Claude Code | Tested with 2.1.358 | `claude --version` |
+| Codex CLI | Tested with 0.180.0. Linux requires support for `--no-daemon`. | `codex --version` |
+
+## Linux setup
+
+For the browser dashboard on CachyOS or Arch, install the build tools and file opener if missing.
+
+```sh
+sudo pacman -S --needed git base-devel rust xdg-utils
+```
+
+If you manage Rust with rustup, omit `rust` and use the stable toolchain. Once you have the [requirements](#requirements), start the server as your normal user from the repository root.
+
+```sh
+./run-linux.sh
+```
+
+The script checks available RAM and runs the server integration tests and Codex unit tests before launch. The first run needs access to crates.io. Open the single-use login link printed in the terminal. It expires after ten minutes. For another link, run `./target/debug/agent-dashboard-rs --link` from a second terminal. Keep the link private. The server stores login data in `~/.local/state/agent-dashboard`.
+
+To start a session from a project directory, use the full path to the built dashboard client. For example, if you cloned into `~/99/my-dashboard`, run one of these commands.
+
+```sh
+~/99/my-dashboard/target/debug/dash codex
+~/99/my-dashboard/target/debug/dash claude
+~/99/my-dashboard/target/debug/dash opencode
+```
+
+Avoid putting the build directory first on your PATH. Some distributions already use `dash` as a system shell. Closing a session leaves the calling shell open on Linux. Finish your sessions before stopping the server with Ctrl+C.
+
+The integration tests use a disposable home directory and a shell in place of the agents. To restart after a successful build, run `./target/debug/agent-dashboard-rs`.
+
+Linux terminal cleanup uses pidfds (Linux 5.3 or newer). On Linux 6.9 and newer the dashboard can signal the whole terminal process group. Programs that detach into their own session can outlive it.
+
+For a native window, tray, cat and notifications, follow the [Linux desktop instructions](app/README.md#linux). The desktop app can start the server itself. The remaining setup instructions are for Windows.
+
+## Codex
+
+Sign in to `codex` once from your terminal. Choose **New session → Codex**, select a folder and leave the prompt blank for an interactive terminal, or run `dash codex` from a project folder. Use **Resume in terminal** to reopen a recorded thread. Type replies, approve actions and interrupt work directly in the Codex terminal. On Windows and Linux, open a recorded Claude Code, Codex or opencode session to see **Steps**, **Timeline**, **Canvas** and **References**. The four views also appear above a linked terminal. Outside the terminal, press **V** to cycle through them. A terminal without a recording has no tabs.
+
+The dashboard reads the last 24 hours of unarchived CLI and VS Code threads from `$CODEX_HOME/state_5.sqlite` (default `~/.codex/state_5.sqlite`). It shows the first request and the most recent completed answer in the last 512 KiB of the session log. A long turn can push that answer out of view. Activity is an estimate based on the last two minutes. A missing or incompatible index leaves the terminal available without recorded history.
+
+Steps and Timeline show sub-agents. For Codex the dashboard lists up to 128 recent direct children per session from the local thread index. Older indexes without thread links show the main session only. Click a child to see its brief, latest public reply, history and references when recorded. If the child lacks a distinct first message, the dashboard checks the first 8 MiB of its log for a task from the parent addressed to that child. A large inherited conversation can put the task beyond this limit. If Codex stored the brief as encrypted content, the Input section explains why the text is unavailable.
+
+**References** shows file reads and changes, images, local links, and skills identified from reads of `SKILL.md`. It scans up to 1,000 actions across recent log tails (2 MiB per thread, 16 MiB total). Token totals and context appear when Codex records usage. Expand **History** for public messages and completed tool summaries. The reader scans up to 8 MiB per page and excludes raw commands, tool output and private reasoning. Older logs can lack these events.
+
+For a linked Codex terminal, expand the cat’s session and choose **Message**. Sending requires an empty prompt and a matching visible draft after paste. Check the terminal if the message wraps or the screen changes. **Stop turn** requires a visible interrupt shortcut and an empty prompt. Use the terminal for slash commands and individual sub-agent interruptions.
+
+For Codex sessions started from the dashboard or with `dash codex`, **Active now** and the cat flag interactive approval requests and questions they recognize on the terminal screen. Open the terminal to review and respond. The dashboard never approves a request automatically.
+
+For Codex sessions started elsewhere, the dashboard flags pending questions recorded in the session log. It checks the last 512 KiB for threads updated in the past two minutes and 64 KiB for older threads, so it can miss earlier requests. Answer in the original Codex client.
+
+On Linux the dashboard uses `codex --no-daemon` for new sessions so it can associate the terminal with its thread. Use a CLI that supports this flag, such as 0.180.0. On Windows, and on Linux without a unique writer lock, a new terminal can appear separately from the recording. Open the recorded row for its tabs.
 
 ## Set up, step by step
 
@@ -22,10 +87,10 @@ Type all commands in PowerShell, not in cmd. They install the app in `my-dashboa
 | --- | --- | --- |
 | Windows, 64-bit (x64) | Tested on Windows 10 22H2 | |
 | Git | Any recent one | `winget install --id Git.Git` |
-| Rust | 1.88 or newer, MSVC. Tested with 1.101 | `winget install --id Rustlang.Rustup` |
+| Rust | 1.97 or newer, MSVC. Tested with 1.101 | `winget install --id Rustlang.Rustup` |
 | Microsoft C++ Build Tools | Tested with 2022 | The command below |
 | WebView2 | Any. Part of Windows 10 (1803 and later) and 11 | [Download](https://developer.microsoft.com/microsoft-edge/webview2/), only if it is missing |
-| Claude Code, opencode or both | Tested with Claude Code 2.1.358 and opencode 2.6.7. opencode 1 does not work | Step 2 |
+| Claude Code, Codex or opencode | See [Requirements](#requirements) | Step 2 |
 
 The C++ Build Tools, with the "Desktop development with C++" workload. This is a large download and asks for administrator rights:
 
@@ -41,9 +106,9 @@ rustup default stable-msvc
 cargo --version
 ```
 
-### 2. Install Claude Code or opencode
+### 2. Install Claude Code, Codex or opencode
 
-One of them is enough.
+One of them is enough. For Codex, use the native Codex CLI executable and run `codex` once to sign in.
 
 ```powershell
 irm https://claude.ai/install.ps1 | iex              # Claude Code
@@ -54,6 +119,7 @@ Open a new PowerShell and check where they are:
 
 ```powershell
 where.exe claude
+where.exe codex
 where.exe opencode
 ```
 
@@ -101,12 +167,12 @@ cd C:\path\to\your\project
 & "$HOME\my-dashboard\target\release\dash.exe" claude
 ```
 
-For opencode, end the line with `opencode`. The program works in your terminal as usual, and after your first prompt the session is also in the dashboard.
+For Codex or opencode, replace the last word with `codex` or `opencode`. The program works in your terminal as usual, and after your first prompt the session is also in the dashboard.
 
 After that you can start sessions in the dashboard:
 
 1. Click "New session", or press `N`.
-2. Choose Claude, opencode or Shell.
+2. Choose Claude, Codex, opencode or Shell.
 3. Choose a folder. The list has the folders of the sessions that the dashboard knows, so it is empty until a first session has run. To add a folder, start a session in it as above.
 4. Type what it should do and click "Start".
 
@@ -205,7 +271,7 @@ Remove-Item -Recurse -Force "$env:LOCALAPPDATA\agent-dashboard", "$env:LOCALAPPD
 Remove-Item -Recurse "HKCU:\Software\Classes\AppUserModelId\local.agent-dashboard.desktop" -ErrorAction SilentlyContinue
 ```
 
-Claude Code, opencode and their session history stay.
+Claude Code, Codex, opencode and their session history stay.
 
 ## If something does not work
 
@@ -258,18 +324,18 @@ The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConso
 
 ## Sessions in the app
 
-- "New session" starts Claude, opencode or a shell (`pwsh`, else Windows PowerShell). The page names one of these three and a recorded session, whose folder is used. It cannot send a command line.
+- "New session" starts Claude, Codex, opencode or a shell (`$SHELL` on Linux, PowerShell on Windows). The page names one of these four and a recorded session, whose folder is used. It cannot send a command line.
 - At most 16 run at once. One that ended stays for 10 minutes. Stopping the server ends all of them.
 - A terminal has one size: that of the client that typed or changed its own size last. While `dash` shows it, it keeps the size of that terminal, and pages shrink their text to fit.
 - You type in the terminal itself. In a narrow window there is a reply box: Enter sends, Shift+Enter starts a new line. F6 leaves the terminal.
-- Stop, with one confirm click, is on the card of each running sub-agent and in the row of a session whose main chat works. opencode has an address for that; there, Stop in the row also ends the sub-agents. For Claude the server presses the keys in the terminal, and only when the screen shows its prompt and names the sub-agent. Otherwise it sends nothing and says why. A new version of Claude Code can look different: then Stop refuses, see `src/stop.rs`.
-- A click on a sub-agent, also one of opencode, opens a side panel with its brief, report, tokens and references: the files, screenshots and local addresses that it wrote or named. They are the rows of the References view, for this sub-agent only. An image opens in a dialog that fits the window.
+- For Claude Code and opencode, Stop, with one confirm click, is on the card of each running sub-agent and in the row of a session whose main chat works. opencode has an address for that; there, Stop in the row also ends the sub-agents. For Claude the server presses the keys in the terminal, and only when the screen shows its prompt and names the sub-agent. Otherwise it sends nothing and says why. A new version of Claude Code can look different: then Stop refuses, see `src/stop.rs`.
+- A click on a Claude Code, Codex or opencode sub-agent opens a side panel with its brief, report, tokens and references: the files, screenshots and local addresses that it wrote or named. They are the rows of the References view, for this sub-agent only. An image opens in a dialog that fits the window.
 - A preview opens for a file that the session wrote with a tool. A file that is only named in a text opens if it is in the folder of the session or the temporary folder. An image also opens if it is in a folder in which the session wrote, or in the git repository of such a file. A drive, or a folder that holds your user profile, does not open as a whole. Files with keys or passwords have no preview.
-- The panel also has the history of the sub-agent: every tool call and message, newest first, 10 at a time, live while it runs. A click on a step shows its input and output, up to 4,000 characters each. The history of the main chat is in References, closed until you open it. Keys, passwords and login links that look like one are hidden; a secret of another form is not recognised.
+- For Claude Code and opencode the panel also has the history of the sub-agent: every tool call and message, newest first, 10 at a time, live while it runs. A click on a step shows its input and output, up to 4,000 characters each. The history of the main chat is in References, closed until you open it. Keys, passwords and login links that look like one are hidden; a secret of another form is not recognised.
 - Context, on the cards, in the panel and in References, is what the last request held, against the most that the model takes. The tokens are the total of all requests. After a compaction the new size is known with the next answer. opencode only gives the size when a request is over.
 - The maximum of a Claude model comes from a table in `src/meter.rs`, made from Anthropic's documentation: a new model needs a new line there, and shows "maximum unknown" until then. So do Opus 4.6 and Sonnet 4.6 up to 200k, as their log does not tell 200k from 1M. Claude Code can compact earlier than the maximum, by default near 400k for a model with 1M, and holds 200k with `CLAUDE_CODE_DISABLE_1M_CONTEXT`; the log says neither. For opencode it comes from its model list and your own config, not from the config of a project.
-- For opencode the references hold what its write, edit and patch tools wrote, screenshots of commands that ended well, and what the answers name. Files that a shell command changed in another way are not known.
-- Close session, with one confirm click, ends Claude or opencode and everything it started. The history stays: "Resume" goes on with it in a terminal of the app (it asks first if the session may still run outside the app), and "Copy resume command" copies the line for your own terminal. There is no such button for a shell, or for a session started outside the app or `dash`.
+- For opencode the references include completed file reads, what its write, edit and patch tools wrote, screenshots of commands that ended well, and what the answers name. Files that a shell command changed in another way are not known.
+- Close session, with one confirm click, ends the selected Claude, Codex or opencode terminal. The history stays: "Resume" goes on with it in a terminal of the app (it asks first if the session may still run outside the app), and "Copy resume command" copies the line for your own terminal. There is no such button for a shell, or for a session started outside the app or `dash`.
 - opencode 2 is a server and a terminal interface. Each opencode terminal gets its own `opencode serve`, on a free port of this computer and with a password of its own, and shows it with `opencode --server`. The dashboard reads the events there. That server ends with the terminal. With `--server` or `--standalone` of your own the dashboard adds nothing, and then only shows the terminal.
 - A plain `opencode`, started without the dashboard, starts a background server. That one continues every session that has a mark for unfinished work in the database of opencode, also one that still works in the dashboard. opencode has no setting against it, so the dashboard removes the mark of its own sessions when their work starts: `time_suspended` in `session_v2`, and the running rows in `job`. So a session that is cut off, for example by `restart.ps1`, waits for you and does not go on by itself. One case is left: a message that you send while a turn runs is taken over by a background server that starts before that turn ends.
 - opencode 2 keeps sessions in other tables of its database than opencode 1. The dashboard reads both, and shows a session once. At its first start, opencode 2 copies the sessions of opencode 1 into its tables and deletes their old events, so copy `opencode.db*` before that if you want to keep them. A session started outside the dashboard can show as idle while one step is silent for more than 2 minutes, because opencode writes its text when the step ends.
@@ -280,6 +346,7 @@ The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConso
 ## dash: the same from your own terminal
 
     dash claude [arguments]
+    dash codex [arguments]
     dash opencode [arguments]
 
 The program runs in your terminal as usual, but the server owns it: the dashboard can type too, and closing the tab leaves it running. It gets your folder, environment and arguments. If the server does not run, or input or output is not a terminal (as in `claude -p "..." | more`), dash runs the program directly.

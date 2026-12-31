@@ -124,6 +124,11 @@ impl Server {
             if let Some(home) = std::env::home_dir() {
                 command.current_dir(home);
             }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
             hide(&mut command, flags);
             command.spawn()
         };

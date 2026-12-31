@@ -11,6 +11,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
 use axum::body::Bytes;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{
@@ -112,6 +115,8 @@ pub struct Session {
     /// The child with everything it started.
     #[cfg(windows)]
     group: Option<crate::job::Group>,
+    #[cfg(target_os = "linux")]
+    pidfd: Option<OwnedFd>,
 }
 
 impl Spec {
@@ -166,6 +171,13 @@ impl Session {
         let group = child
             .as_raw_handle()
             .and_then(|child| crate::job::Group::of(child).ok());
+
+        // Open before the waiter can reap the child. A later close must never target a reused PID.
+        #[cfg(target_os = "linux")]
+        let pidfd = child_pid.and_then(|pid| {
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+        });
 
         let shared = Arc::new(Mutex::new(Shared {
             replay: Replay::default(),
@@ -243,23 +255,16 @@ impl Session {
             child_pid,
             #[cfg(windows)]
             group,
+            #[cfg(target_os = "linux")]
+            pidfd,
         })
     }
 
     /// Snapshot and subscription are taken under one lock, so no output is lost or repeated.
     pub fn attach(&self) -> Attached {
         let s = self.shared.lock().unwrap();
-        let bytes = |part: &VecDeque<u8>| {
-            let (a, b) = part.as_slices();
-            Bytes::from([a, b].concat())
-        };
         Attached {
-            replay: s
-                .replay
-                .parts
-                .iter()
-                .map(|(size, part)| (size.cols, size.rows, bytes(part)))
-                .collect(),
+            replay: s.replay.snapshot(s.screen.screen(), s.applied),
             truncated: s.replay.truncated,
             size: (s.applied.cols, s.applied.rows),
             exited: s.exited,
@@ -272,6 +277,11 @@ impl Session {
         let s = self.shared.lock().unwrap();
         let lines = s.screen.screen().rows(0, s.applied.cols);
         lines.map(|line| line.trim_end().into()).collect()
+    }
+
+    pub fn codex_composer(&self, expected: Option<&str>) -> bool {
+        let shared = self.shared.lock().unwrap();
+        codex_composer(shared.screen.screen(), expected)
     }
 
     pub async fn write(&self, data: Bytes) {
@@ -323,7 +333,13 @@ impl Session {
         }
         #[cfg(windows)]
         return self.group.as_ref()?.has(pid);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            // portable-pty starts a new session. Jobs in the shell can have separate process groups.
+            let sid = unsafe { libc::getsid(i32::try_from(pid).ok()?) };
+            (sid > 0).then_some(sid as u32 == self.child_pid?)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         None
     }
 
@@ -338,6 +354,25 @@ impl Session {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn signal(&self, signal: i32) {
+        let Some(fd) = &self.pidfd else { return };
+        let send = |flags: u32| unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                flags,
+            )
+        };
+        const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 1 << 2;
+        if send(PIDFD_SIGNAL_PROCESS_GROUP) < 0 {
+            // Before Linux 6.9 only the session leader can be signalled by pidfd.
+            send(0);
+        }
+    }
+
     /// Closes the PTY, which tells the child to end, and gives it a moment to do so.
     pub async fn close(&self) {
         let (exited, mut events, master) = {
@@ -347,11 +382,19 @@ impl Session {
         // Not under the lock: closing can block until the reader thread has taken the last output.
         thread::spawn(move || drop(master));
         if exited.is_none() {
+            // The reader and writer still hold duplicates of the master on Linux.
+            #[cfg(target_os = "linux")]
+            self.signal(libc::SIGHUP);
             ended(&mut events).await;
+            #[cfg(target_os = "linux")]
+            if self.state().0.is_none() {
+                self.signal(libc::SIGKILL);
+                ended(&mut events).await;
+            }
         }
     }
 
-    /// As close, and then ends by force what is left, also what the child started outside the terminal.
+    /// On Windows the job also contains children started outside the terminal.
     /// False if the child still runs.
     pub async fn end(&self) -> bool {
         self.close().await;
@@ -392,6 +435,38 @@ fn cells(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
 }
 
+// Codex draws its placeholder dimmed, with the cursor immediately after the chevron.
+// A selection menu, permission dialog or existing draft must never receive a sprite message.
+fn codex_composer(screen: &vt100::Screen, expected: Option<&str>) -> bool {
+    let (row, col) = screen.cursor_position();
+    let (height, width) = screen.size();
+    if row + 5 < height.get() || screen.hide_cursor() {
+        return false;
+    }
+    let lines: Vec<_> = screen.rows(0, width.get()).collect();
+    let Some(prompt) = lines.get(row as usize) else {
+        return false;
+    };
+    let footer = &lines[row as usize + 1..];
+    if let Some(text) = expected {
+        // Codex hides the shortcut hint during editing. Leave wrapped or ambiguous pastes for review.
+        return col > 2
+            && prompt.strip_prefix("› ") == Some(text)
+            && !footer.iter().any(|line| line.contains("Enter to"))
+            && screen
+                .cell(row, 2)
+                .is_some_and(|c| !c.dim() && c.has_contents());
+    }
+    col == 2
+        && prompt.starts_with("› ")
+        && screen
+            .cell(row, 2)
+            .is_some_and(|c| c.dim() && c.has_contents())
+        && footer
+            .iter()
+            .any(|line| line.contains("? for shortcuts") || line.contains("esc to interrupt"))
+}
+
 fn blank(size: PtySize) -> vt100::Parser {
     vt100::Parser::new(cells(size.rows), cells(size.cols), 0)
 }
@@ -406,6 +481,36 @@ struct Replay {
 }
 
 impl Replay {
+    fn snapshot(&self, screen: &vt100::Screen, current: PtySize) -> Vec<(u16, u16, Bytes)> {
+        use vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
+
+        let mut replay = Vec::new();
+        // A long session can lose the initial mouse setup. Without it, wheel events never reach the app.
+        if self.truncated {
+            let mode = match screen.mouse_protocol_mode() {
+                Mode::None => "",
+                Mode::Press => "\x1b[?9h",
+                Mode::PressRelease => "\x1b[?1000h",
+                Mode::ButtonMotion => "\x1b[?1002h",
+                Mode::AnyMotion => "\x1b[?1003h",
+            };
+            let encoding = match screen.mouse_protocol_encoding() {
+                Encoding::Default => "",
+                Encoding::Utf8 => "\x1b[?1005h",
+                Encoding::Sgr => "\x1b[?1006h",
+            };
+            if !mode.is_empty() {
+                let size = self.parts.front().map_or(current, |(size, _)| *size);
+                replay.push((size.cols, size.rows, Bytes::from([mode, encoding].concat())));
+            }
+        }
+        replay.extend(self.parts.iter().map(|(size, part)| {
+            let (a, b) = part.as_slices();
+            (size.cols, size.rows, Bytes::from([a, b].concat()))
+        }));
+        replay
+    }
+
     /// Appends `data`; over `limit`, drops from the front up to the next line start so that a replay
     /// does not begin inside an escape sequence or a UTF-8 character.
     fn push(&mut self, size: PtySize, data: &[u8], limit: usize) {
@@ -435,6 +540,66 @@ impl Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn closes_a_linux_pty_while_the_reader_is_attached() {
+        let session = Session::spawn(Spec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec sleep 30".into()],
+            cwd: "/".into(),
+            env: None,
+            extra: Vec::new(),
+            cols: 80,
+            rows: 24,
+        })
+        .unwrap();
+        let _attached = session.attach();
+        assert_eq!(session.has(std::process::id()), Some(false));
+        assert!(session.end().await);
+    }
+
+    #[test]
+    fn codex_composer_rejects_drafts_and_approval_prompts() {
+        let mut p = blank(size(80, 24));
+        p.process(
+            "\x1b[21;1H› \x1b[2mAsk Codex\x1b[0m\x1b[24;1H? for shortcuts\x1b[21;3H".as_bytes(),
+        );
+        assert!(codex_composer(p.screen(), None));
+        assert!(!codex_composer(p.screen(), Some("draft")));
+        p.process(b"\x1b[Kdraft\x1b[24;1H\x1b[K\x1b[21;8H");
+        assert!(!codex_composer(p.screen(), Some("different")));
+        assert!(codex_composer(p.screen(), Some("draft")));
+        assert!(!codex_composer(p.screen(), None));
+        p.process(b"\x1b[21;3H");
+        assert!(!codex_composer(p.screen(), None));
+        p.process(b"\x1b[24;1HEnter to approve\x1b[21;8H");
+        assert!(!codex_composer(p.screen(), Some("draft")));
+    }
+
+    #[test]
+    fn truncated_replay_restores_mouse_reporting_on_reattach() {
+        let mut replay = Replay::default();
+        let mut live = blank(size(80, 24));
+        let setup = b"\x1b[?1002h\x1b[?1006h\n";
+        live.process(setup);
+        replay.push(size(80, 24), setup, 12);
+        assert!(replay.truncated && replay.parts.is_empty());
+        assert_eq!(replay.snapshot(live.screen(), size(80, 24)).len(), 1);
+        replay.push(size(80, 24), b"recent\n", 12);
+        let mut client = blank(size(80, 24));
+        for (_, _, data) in replay.snapshot(live.screen(), size(80, 24)) {
+            client.process(&data);
+        }
+        assert_eq!(
+            client.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::ButtonMotion
+        );
+        assert_eq!(
+            client.screen().mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
+    }
 
     #[test]
     fn replay_is_bounded_and_starts_on_a_line() {

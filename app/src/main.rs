@@ -27,7 +27,7 @@ use std::{
 
 use server::{Client, Server};
 use tauri::{
-    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry,
+    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     menu::{CheckMenuItem, Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::NewWindowResponse,
@@ -192,10 +192,21 @@ fn tray(app: &AppHandle) -> Result<(), Error> {
     let open = MenuItem::with_id(app, "open", "Open dashboard", true, None::<&str>)?;
     let at_login =
         CheckMenuItem::with_id(app, "at-login", "Start at login", true, on, None::<&str>)?;
+    #[cfg(windows)]
     let sprite = CheckMenuItem::with_id(app, "sprite", "Show sprite", true, true, None::<&str>)?;
     let quit = "Quit (the server keeps running)";
     let quit = MenuItem::with_id(app, "quit", quit, true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &sprite, &at_login, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open,
+            #[cfg(windows)]
+            &sprite,
+            &at_login,
+            &quit,
+        ],
+    )?;
+    #[cfg(windows)]
     app.manage(SpriteItem(sprite));
     TrayIconBuilder::new()
         .icon(app.default_window_icon().ok_or("no icon")?.clone())
@@ -251,7 +262,8 @@ fn forget_startup_state() {
 }
 
 /// "Show sprite" in the tray menu. The sprite can also be hidden from its own menu.
-struct SpriteItem(CheckMenuItem<Wry>);
+#[cfg(windows)]
+struct SpriteItem(CheckMenuItem<tauri::Wry>);
 
 /// Without a sprite, Windows shows all notifications.
 #[cfg(windows)]
@@ -260,7 +272,7 @@ fn start_sprite(app: &AppHandle, data: PathBuf) {
     let actor = app.clone();
     let outside = sprite::Outside {
         open: Box::new(move |id| open_session(&opener, id)),
-        notify: Box::new(move |notice| notify_by_windows(&notifier, notice)),
+        notify: Box::new(move |notice| notify_by_system(&notifier, notice)),
         hidden: Box::new(move |hidden| {
             let _ = item.state::<SpriteItem>().0.set_checked(!hidden);
         }),
@@ -277,7 +289,7 @@ fn start_sprite(app: &AppHandle, data: PathBuf) {
     }
 }
 
-fn notify_by_windows(app: &AppHandle, notice: &Notice) {
+fn notify_by_system(app: &AppHandle, notice: &Notice) {
     let (app, session) = (app.clone(), notice.id.clone());
     let id = app.config().identifier.clone();
     notify::show(&id, notice, move || open_session(&app, &session));
@@ -406,7 +418,9 @@ fn deliver(app: &AppHandle, active: Vec<Notice>, new: Vec<Notice>) {
     if let Some(sprite) = app.try_state::<sprite::Sprite>() {
         return sprite.send(sprite::Message::Update(active, new));
     }
-    new.iter().for_each(|n| notify_by_windows(app, n));
+    #[cfg(not(windows))]
+    let _ = active;
+    new.iter().for_each(|n| notify_by_system(app, n));
 }
 
 /// The session that the window shows now.

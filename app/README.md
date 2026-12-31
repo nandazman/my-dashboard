@@ -1,6 +1,34 @@
 # Agent Dashboard, the desktop app
 
-A Tauri window on the server in the parent folder, with a tray icon, a sprite on the desktop and notifications. Windows only so far.
+A desktop window on the server in the parent folder, with a tray icon and notifications.
+
+## Linux
+
+From this directory on CachyOS or Arch with Rust installed, run
+
+```sh
+sudo pacman -S --needed base-devel python-gobject python-cairo gtk3 webkit2gtk-4.1 libayatana-appindicator librsvg libnotify desktop-file-utils
+./linux.sh --install
+./linux.sh
+```
+
+Skip the package command if you already have the dependencies. The installer adds **Agent Dashboard** to your application menu for your user only. It does not enable autostart. Run it again if you move the checkout. To remove the entry, delete `agent-dashboard-app.desktop` under `${XDG_DATA_HOME:-$HOME/.local/share}/applications`.
+
+The launcher uses the native GTK 3 window in `linux.py`. Run `./linux.sh --hidden` to start in the tray. **Start at login** in the tray menu starts it this way through `$XDG_CONFIG_HOME/autostart/agent-dashboard-app.desktop`. Disable that option before moving the checkout. The launcher searches `~/.local/bin`, `~/.bun/bin` and `~/.cargo/bin` for Codex, Claude Code and opencode. It prefers system WebKitGTK. If a local WebKitGTK runtime is already extracted under `app/target/linux-deps/usr`, the launcher can use it with Bubblewrap instead.
+
+The launcher builds the Rust server if missing. The first build can take several minutes and requires more than 4 GiB of available RAM. If memory runs low, the build stops and you can open the app again later to resume.
+
+The GTK launcher shows Calico on X11 and XWayland. Click the cat or choose **Active sessions** from the tray. Click a session to open it. Expand its arrow for sub-agents and actions. **Message** sends a prompt to a dashboard-owned Claude Code, Codex or opencode terminal. Supported questions and permissions appear directly in the panel. Use the terminal when a prompt requires it. A session running outside the dashboard has no reply controls.
+
+Calico uses the same popup as Windows. It checks every three seconds and announces completion after two quiet checks. The poll can miss short tasks. Click a notification to open that session. The popup requests keyboard focus only for typing. Right-click to change size, walking, mute, stay on top or visibility. Drag to move. **Show cat** in the tray restores it. Preferences live in `$XDG_CONFIG_HOME/agent-dashboard/sprite.json` (default `~/.config/agent-dashboard/sprite.json`). Place a [custom character pack](#another-character) in the neighboring `sprite/` directory and relaunch. Linux limits scaled frames to 512 pixels per side and the combined scaled strips to 16 megapixels. An invalid pack falls back to Calico.
+
+The cat checks the active X11 window once a second. While it fills the cat's monitor, the cat hides and saves notifications that still apply when you return. XWayland cannot see native Wayland windows for this check or restore focus to them. Desktop positioning requires X11 or XWayland. The optional Linux Tauri build has no cat.
+
+On other distributions install PyGObject with Cairo support, GTK 3, WebKit2 4.1, AyatanaAppIndicator3 and Notify bindings, plus desktop-file-utils. Use a graphical session with D-Bus and a system tray. Closing the window leaves the app in the tray. Select **Open dashboard** from its menu or launch the app again to reopen it. **Quit** leaves the server running.
+
+Set `AGENT_DASHBOARD_SERVER` to an absolute path to override the server executable. The Tauri build uses `notify-send` from libnotify 0.8 or newer. Its notifications omit session names and prompts for privacy. On desktops supporting notification actions, click to open the session.
+
+## Windows
 
     cargo build --release          # target/release/agent-dashboard-app.exe
     cargo test
@@ -17,7 +45,7 @@ Build the server first, in the parent folder: `cargo build --release`.
 - Tray menu: Open dashboard, Show sprite, Start at login (off by default), Quit. Start at login writes `Agent Dashboard` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, with `--hidden`, which starts without a window.
 - Links to other addresses open in the default browser. The pages cannot call the app.
 
-## The sprite
+## The Windows sprite
 
 A calico cat on the desktop, in `src/sprite/`. It sleeps when nothing runs, types while a session works, raises a paw when one needs you, and is glad when one has finished. The number is the count of active sessions, by the same rule as "Active now" in the page.
 
@@ -54,7 +82,3 @@ The app reads `GET /api/runs` every 10 seconds (`src/watch.rs`):
 - Nothing for what was already waiting or finished when the app started. Hidden sessions still notify. While the list is open, Windows shows that, because the list does not have them.
 
 They come from the sprite, or from Windows while it is hidden. A click opens the window on that session. Windows needs a known app id for notifications, so each start writes `HKCU\Software\Classes\AppUserModelId\local.agent-dashboard.desktop`, and an icon in `%LOCALAPPDATA%\local.agent-dashboard.desktop`, where the WebView also keeps its data.
-
-## Another system
-
-`src/watch.rs` and most of `src/server.rs` do not depend on Windows. `src/notify.rs` needs another `prepare` and `show`. The sprite (`src/sprite/`) is only for Windows: without it, all notifications go to `src/notify.rs`. A remote server needs an address instead of a port, and a login link that does not come from a local program.

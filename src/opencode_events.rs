@@ -86,6 +86,11 @@ impl Server {
             const NO_WINDOW: u32 = 0x0800_0000;
             opencode.creation_flags(NO_WINDOW);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            opencode.process_group(0);
+        }
         let child = opencode.spawn()?;
         #[cfg(windows)]
         let group = {
@@ -123,6 +128,11 @@ impl Server {
             group.end();
         }
         let mut child = process.child.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(unix)]
+        if let Ok(None) = child.try_wait() {
+            // SAFETY: our unreaped child leads its own group. The lock prevents a concurrent wait.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+        }
         let _ = child.kill();
         let _ = child.wait();
     }

@@ -6,6 +6,7 @@ const TermView = (() => {
   #pane { --term: #0c0e10; grid-area: 2 / 3; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
   #pane > header { position: relative; display: flex; align-items: center; gap: 0.6rem 1rem; padding: 0.8rem 1rem; background: var(--surface); border-bottom: 1px solid var(--line); }
   #pane > header > div { min-width: 0; flex: 1; }
+  #pane > .toggle { align-self: flex-start; margin: 0.45rem 0.75rem; }
   #pane h2 { font-size: 1.14rem; line-height: 1.4; font-weight: 600; }
   #pane header p { display: flex; align-items: center; gap: 0.4rem; color: var(--muted); }
   #pane .back { display: none; }
@@ -85,10 +86,15 @@ const TermView = (() => {
   const back = button('btn icon back', '', 'session-back', () => go.back());
   back.append(icon('left'));
   set(back, { 'aria-label': 'Back to sessions' });
-  const details = button('btn quiet', 'Details', 'session-details', () => go.details());
-  details.title = 'Steps, timeline, canvas and references';
+  const showDetails = button('btn quiet', 'Details', 'session-details', () => go.details('steps'));
+  showDetails.title = 'Steps, timeline, canvas and references';
+  const details = el('div', 'toggle');
+  set(details, { role: 'group', 'aria-label': 'Session views' });
+  for (const mode of RunsDraw.MODES) {
+    details.append(button('', mode[0].toUpperCase() + mode.slice(1), `terminal-view-${mode}`, () => go.details(mode)));
+  }
   let shut = el('div'); // Close session, made again for each terminal
-  head.append(back, names, details, shut);
+  head.append(back, names, showDetails, shut);
   const ask = el('p', 'ask');
   ask.setAttribute('role', 'status');
   const screen = el('div', 'screen scroll'), composer = el('div', 'composer'), note = el('p', 'note'), form = el('form', 'reply'), keys = el('div', 'keys');
@@ -111,6 +117,7 @@ const TermView = (() => {
   // typed), or with Esc while it is viewed. So the screen says which key is safe to send. Otherwise, and for
   // opencode, the server stops the main turn, or says why not.
   const STOP = {
+    codex: ['Stop turn', 'Interrupt the current Codex turn'],
     claude: ['Stop agent', 'Stop the selected sub-agent, or else the main chat'],
     opencode: ['Stop turn', 'Stop the running turn and its sub-agents'],
   };
@@ -131,7 +138,7 @@ const TermView = (() => {
   // Focus stays where it was, so a phone keyboard stays open.
   keys.onpointerdown = (e) => e.preventDefault();
   composer.append(note, form, keys);
-  pane.append(head, ask, screen, composer);
+  pane.append(head, details, ask, screen, composer);
   // The page has keys of its own.
   pane.addEventListener('keydown', (e) => e.stopPropagation());
 
@@ -258,7 +265,7 @@ const TermView = (() => {
       theme: { background: '#0c0e10', foreground: '#d8dde3' },
       // The ConPTY in vendor/conpty expects the terminal to reflow lines on a resize, as Windows does
       // from build 21376 on. This is about that ConPTY, not about the Windows version.
-      windowsPty: { backend: 'conpty', buildNumber: 21376 },
+      ...(document.documentElement.dataset.os === 'windows' && { windowsPty: { backend: 'conpty', buildNumber: 21376 } }),
     });
     fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
@@ -319,7 +326,7 @@ const TermView = (() => {
       put(title, about.title);
       put(tag, RunsDraw.toolName(s));
       sid.update(s);
-      details.hidden = s.terminal.only;
+      showDetails.hidden = details.hidden = s.terminal.only;
       const [text, name] = STOP[s.terminal.tool] ?? [];
       stop.hidden = !text;
       if (text) { put(stop, text); set(stop, { 'aria-label': name }); }

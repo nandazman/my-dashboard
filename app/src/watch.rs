@@ -191,6 +191,7 @@ impl Session {
             id: self.id.clone(),
             source: match self.source.as_deref() {
                 None => "Claude",
+                Some("codex") => "Codex",
                 Some("opencode") => "opencode",
                 Some(_) => "Shell",
             },
@@ -577,6 +578,8 @@ mod tests {
         let more = json!({ "source": "opencode", "cwd": "F:\\Work\\shop api\\", "project": "x" });
         let row = session("a", 1, more).notice(Kind::Finished, "");
         assert_eq!((row.source, &*row.folder), ("opencode", "shop api"));
+        let row = session("a", 1, json!({ "source": "codex" })).notice(Kind::Finished, "");
+        assert_eq!(row.source, "Codex");
         let row =
             session("a", 1, json!({ "source": "shell", "project": "x" })).notice(Kind::Idle, "");
         assert_eq!((row.source, &*row.folder), ("Shell", "x"));
@@ -594,6 +597,7 @@ mod tests {
         let busy = || json!({ "status": "active", "mainWorking": true });
         let closes = Some(("t1".to_string(), true));
         assert_eq!(row("claude", json!(null), busy()), (true, closes.clone()));
+        assert_eq!(row("codex", json!(null), busy()), (true, closes.clone()));
         assert_eq!(
             row("claude", json!(null), json!({})),
             (false, closes.clone())

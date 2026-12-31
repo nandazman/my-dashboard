@@ -247,7 +247,7 @@ pub fn asked_in_text(line: &str) -> String {
     js::cut(&format!("Asked a question: {line}"), 120)
 }
 
-/// One Windows PowerShell 5.1 line that goes to the session's folder and resumes it. None for an
+/// One shell line that goes to the session's folder and resumes it. None for an
 /// id that is not plain letters, digits, "-" and "_", since it is pasted into a terminal.
 pub fn resume_command(tool: &str, id: &str, cwd: Option<&str>) -> Option<String> {
     let plain = id.len() <= 128
@@ -259,10 +259,26 @@ pub fn resume_command(tool: &str, id: &str, cwd: Option<&str>) -> Option<String>
         return None;
     }
     let run = match tool {
+        "codex" => format!("codex resume {id}"),
         "opencode" => format!("opencode --session {id}"),
         _ => format!("claude --resume {id}"),
     };
     let Some(cwd) = cwd else { return Some(run) };
+    if cfg!(unix) {
+        if cwd.chars().any(char::is_control) {
+            return None;
+        }
+        // Escape backslashes outside quotes too, so fish and POSIX shells agree.
+        let mut quoted = String::new();
+        for c in cwd.chars() {
+            match c {
+                '\\' => quoted.push_str(r"'\\'"),
+                '\'' => quoted.push_str(r"'\''"),
+                _ => quoted.push(c),
+            }
+        }
+        return Some(format!("cd '{quoted}' && {run}"));
+    }
     // PowerShell also ends a single-quoted string at a curly quote. Doubling keeps any of them as text.
     let mut quoted = String::new();
     for c in cwd.chars() {

@@ -260,7 +260,7 @@ window.RefsView = (() => {
       Object.assign(state, change, { shown: PAGE });
       draw();
     }
-    // An opencode session's sub-agents come with the answer, not with the session.
+    // opencode can include updated agent details with the references.
     const agentsNow = () => got?.agents ?? session.agents;
     const nameOf = (id) => (id === null ? 'Main session' : agentsNow().find((a) => a.id === id)?.description || 'Sub-agent with no description');
     // The agent's name, as a button if the side panel can show it.
@@ -322,7 +322,7 @@ window.RefsView = (() => {
     }
 
     function drawUsed() {
-      if (only || !got.skills) return; // a Node server that has not been restarted serves this file with the old answer
+      if (only || !got.skills) return;
       skills.box.hidden = tokens.box.hidden = false;
       // Made again only on a change, so focus and the table's scroll position stay.
       const seen = JSON.stringify([got.skills, got.mainUsage ?? session.mainUsage, agentsNow().map((a) => [a.id, a.description, a.status, a.usage]), session.mainWorking, session.waiting, session.status]);

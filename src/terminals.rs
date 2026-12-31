@@ -1,4 +1,4 @@
-//! The terminals that this server owns. Each runs claude, opencode or a shell. Clients come and go: a page
+//! The terminals that this server owns. Each runs claude, codex, opencode or a shell. Clients come and go: a page
 //! through `/ws`, and the `dash` program, which starts its own terminal, through `/ws/dash`.
 
 use std::{
@@ -61,13 +61,14 @@ const FIRST_SIZE: (u16, u16) = (80, 24);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Claude,
+    Codex,
     Opencode,
     Shell,
 }
 
 impl Tool {
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Claude, Self::Opencode, Self::Shell]
+        [Self::Claude, Self::Codex, Self::Opencode, Self::Shell]
             .into_iter()
             .find(|tool| tool.name() == name)
     }
@@ -75,6 +76,7 @@ impl Tool {
     pub fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
+            Self::Codex => "codex",
             Self::Opencode => "opencode",
             Self::Shell => "shell",
         }
@@ -120,6 +122,17 @@ impl Start {
                 recorded = Some(id.clone());
                 let [end, prompt] = open_session::args_for(prompt);
                 vec!["--session-id".into(), id, end, prompt]
+            }
+            Tool::Codex => {
+                let mut args = Vec::new();
+                // Keep the writer lock in this child so its thread can be identified on Linux.
+                if cfg!(target_os = "linux") {
+                    args.push("--no-daemon".into());
+                }
+                if !js::trim(prompt).is_empty() {
+                    args.extend(["--".into(), prompt.into()]);
+                }
+                args
             }
             Tool::Opencode => vec![format!("--prompt={prompt}")],
             Tool::Shell => Vec::new(),
@@ -233,6 +246,53 @@ fn uuid() -> Result<String, Error> {
     Ok(parts.join("-"))
 }
 
+/// Never guess by project or timestamp. A shared daemon can have several threads open.
+#[cfg(target_os = "linux")]
+fn codex_thread(pid: u32, home: &std::path::Path) -> Option<String> {
+    let locks = home.join("thread-writer-locks");
+    let mut threads = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()?
+        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter(|file| {
+            file.parent() == Some(locks.as_path()) && file.extension().is_some_and(|e| e == "lock")
+        })
+        .filter_map(|file| Some(file.file_stem()?.to_str()?.to_owned()));
+    let id = threads.next()?;
+    threads.next().is_none().then_some(id)
+}
+
+// Codex 0.180 shows prompts in the terminal only. Require the live footer, never copy prompt text.
+fn codex_wait(screen: &[String]) -> Option<&'static str> {
+    let end = screen.iter().rposition(|line| !line.trim().is_empty())? + 1;
+    let lines = &screen[..end];
+    let footer = lines[end.saturating_sub(3)..]
+        .iter()
+        .map(|line| line.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut rows = lines.iter().rev().map(|line| line.trim());
+    let confirm = "Press enter to confirm or esc to cancel";
+    if footer.trim_end_matches(" or o to open thread").ends_with(confirm)
+        && rows.clone().any(|line| line.starts_with("› "))
+        && rows
+            .clone()
+            .map(|line| line.trim_start_matches("› "))
+            .find(|line| line.starts_with("1. "))
+            .is_some_and(|line| line.starts_with("1. Yes, "))
+    {
+        return Some("Waiting for permission");
+    }
+    if (footer.contains("to submit answer") || footer.contains("to submit all"))
+        && (footer.ends_with("to interrupt")
+            || footer.ends_with("to submit answer")
+            || footer.ends_with("to submit all"))
+        && rows.any(|line| line.starts_with("Question ") && line.contains('/'))
+    {
+        return Some("Waiting for your answer");
+    }
+    None
+}
+
 pub struct Terminal {
     pub id: String,
     pub tool: Tool,
@@ -273,7 +333,7 @@ impl Terminal {
         if typed(&data) {
             self.asks.release();
         }
-        let esc = self.tool != Tool::Shell && *data == *b"\x1b";
+        let esc = matches!(self.tool, Tool::Claude | Tool::Opencode) && *data == *b"\x1b";
         let data = if esc { ESC.into() } else { data };
         self.session.write(data).await;
     }
@@ -361,6 +421,10 @@ impl Terminal {
         done.ok()
     }
 
+    pub fn codex_ready(&self) -> bool {
+        self.session.codex_composer(None)
+    }
+
     /// True once opencode does not work on this session and its sub-agents any more.
     pub async fn abort(&self, session: &str) -> Result<bool, Error> {
         let server = self.server.as_ref();
@@ -381,6 +445,9 @@ impl Terminal {
     /// Sends a new message to the program, as if it were typed. Nothing is sent while a prompt waits,
     /// so that the message cannot answer it by accident. A shell has no chat to write to.
     pub async fn message(&self, text: &str) -> Result<(), Error> {
+        if self.tool == Tool::Codex && text.trim_start().starts_with('/') {
+            return Err("Use the Codex terminal for slash commands.".into());
+        }
         if self.tool == Tool::Shell {
             return Err("A shell has no chat to write to.".into());
         }
@@ -401,12 +468,25 @@ impl Terminal {
         let paste = format!("\x1b[200~{text}\x1b[201~");
         let sent = self
             .alone(false, async {
+                if self.tool == Tool::Codex && !self.codex_ready() {
+                    return Err(
+                        "Nothing sent. Open the Codex terminal and check for a draft or prompt."
+                            .into(),
+                    );
+                }
                 self.session.write(paste.into()).await;
                 sleep(Duration::from_millis(100)).await;
+                if self.tool == Tool::Codex && !self.session.codex_composer(Some(text)) {
+                    return Err(
+                        "Check the pasted message in the Codex terminal. Enter was not pressed."
+                            .into(),
+                    );
+                }
                 self.session.write(Bytes::from_static(b"\r")).await;
+                Ok(())
             })
             .await;
-        sent.ok_or_else(|| "It took too long to send.".into())
+        sent.unwrap_or_else(|| Err("It took too long to send.".into()))
     }
 
     pub fn recorded(&self) -> Option<String> {
@@ -431,6 +511,7 @@ impl Terminal {
         let waiting = exited.is_none() && open.is_some_and(|o| o.status == "waiting");
         let title = match self.tool {
             Tool::Claude => "Claude session",
+            Tool::Codex => "Codex session",
             Tool::Opencode => "opencode session",
             Tool::Shell => "Shell",
         };
@@ -439,7 +520,9 @@ impl Terminal {
             project: js::basename(&self.cwd).into(),
             cwd: Some(self.cwd.clone()),
             resume: self.recorded().and_then(|id| match self.tool {
-                Tool::Opencode => runs::resume_command("opencode", &id, Some(&self.cwd)),
+                Tool::Codex | Tool::Opencode => {
+                    runs::resume_command(self.tool.name(), &id, Some(&self.cwd))
+                }
                 _ => None,
             }),
             title: title.into(),
@@ -620,6 +703,17 @@ impl Terminals {
         for terminal in all {
             if terminal.running() {
                 terminal.follow(live);
+                #[cfg(target_os = "linux")]
+                if terminal.tool == Tool::Codex
+                    && let Some(pid) = terminal.session.child_pid
+                    && let Some(home) = crate::codex::home()
+                    && let Some(id) = codex_thread(pid, &home)
+                    && sessions
+                        .iter()
+                        .any(|s| s.source == Some("codex") && s.id == id)
+                {
+                    *lock(&terminal.recorded) = Some(id);
+                }
                 let heard = lock(&terminal.heard);
                 let asked = heard.asking.values();
                 asking.extend(asked.map(|a| (a.top.clone(), a.about.clone())));
@@ -641,6 +735,14 @@ impl Terminals {
             }
             let id = id.unwrap_or_else(|| format!("terminal-{}", terminal.id));
             rows.insert(id, terminal);
+        }
+        for (id, terminal) in &rows {
+            if terminal.tool == Tool::Codex
+                && terminal.running()
+                && let Some(reason) = codex_wait(&terminal.screen())
+            {
+                asking.insert(id.clone(), reason.into());
+            }
         }
         for s in sessions.iter_mut() {
             // opencode does not tell which of its sessions are open, so only Claude Code ones are known here.
@@ -671,7 +773,7 @@ impl Terminals {
         }
         sessions.extend(rows.into_iter().map(|(id, t)| t.row(id, live)));
         // opencode can write nothing for minutes, as during a long command, but its events tell that it works.
-        for s in sessions.iter_mut().filter(|s| s.source.is_some()) {
+        for s in sessions.iter_mut().filter(|s| s.source == Some("opencode")) {
             s.main_working = busy.contains(&s.id) && !s.waiting;
             for agent in s.agents.iter_mut().filter(|a| busy.contains(&a.id)) {
                 agent.status = "running";
@@ -791,8 +893,16 @@ async fn start_for_dash(
 ) -> Result<(Arc<Terminal>, OwnedSemaphorePermit), Error> {
     let request: Request = serde_json::from_str(first)?;
     let tool = Tool::parse(&request.tool).filter(|t| *t != Tool::Shell);
-    let tool = tool.ok_or("only claude and opencode can be started")?;
+    let tool = tool.ok_or("only claude, codex and opencode can be started")?;
     let size = |n: u16, first: u16| if sane(n) { n } else { first };
+    let recorded = match request.args.as_slice() {
+        [action, id, ..]
+            if tool == Tool::Codex && action == "resume" && crate::codex::valid_id(id) =>
+        {
+            Some(id.clone())
+        }
+        _ => None,
+    };
     let start = Start {
         tool,
         args: request.args,
@@ -802,7 +912,7 @@ async fn start_for_dash(
             size(request.cols, FIRST_SIZE.0),
             size(request.rows, FIRST_SIZE.1),
         ),
-        recorded: None,
+        recorded,
     };
     let terminal = app.start(start).await?;
     let place = terminal.clients.clone().try_acquire_owned()?;
@@ -957,6 +1067,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_wait_requires_a_live_prompt() {
+        let wait = |text: &str| codex_wait(&text.lines().map(String::from).collect::<Vec<_>>());
+        let approval = "  1. Yes, proceed (y)\n› 2. No, and tell Codex what to do differently (esc)\n  Press enter to confirm or esc to\n  cancel\n\n";
+        assert_eq!(wait(approval), Some("Waiting for permission"));
+        assert_eq!(wait(&format!("{approval}› Ask Codex\n? for shortcuts")), None);
+        let menu = "› 1. Model\nPress enter to confirm or esc to cancel";
+        assert_eq!(wait(&format!("{approval}{menu}")), None);
+        let question = "Question 1/2 (2 unanswered)\nWhich one?\n› 1. First\ntab to add notes | enter to submit answer\n←/→ to navigate questions | esc to interrupt";
+        assert_eq!(wait(question), Some("Waiting for your answer"));
+        assert_eq!(wait(&format!("{question}\nWorking (esc to interrupt)")), None);
+        let last = "Question 2/2 (1 unanswered)\n› Notes\nenter to submit all | esc to interrupt";
+        assert_eq!(wait(last), Some("Waiting for your answer"));
+        assert_eq!(wait("Can you confirm?\n› Ask Codex"), None);
+        assert_eq!(wait(""), None);
+    }
+
+    #[test]
     fn tells_typing_from_what_a_terminal_sends_by_itself() {
         for keys in [
             "a",
@@ -981,6 +1108,45 @@ mod tests {
         ] {
             assert!(!typed(own.as_bytes()), "{own:?}");
         }
+    }
+
+    #[test]
+    fn codex_treats_the_prompt_as_data_and_resumes_by_id() {
+        let tool = Tool::parse("codex").unwrap();
+        for prompt in ["", "  "] {
+            let start = Start::fresh(tool, prompt, "/".into()).unwrap();
+            if cfg!(target_os = "linux") {
+                assert_eq!(start.args, ["--no-daemon"]);
+            } else {
+                assert!(start.args.is_empty());
+            }
+        }
+        for prompt in ["--help", "exec", "resume abc", "a\nb"] {
+            let start = Start::fresh(tool, prompt, "/".into()).unwrap();
+            assert_eq!(&start.args[start.args.len() - 2..], ["--", prompt]);
+            assert_eq!(start.recorded, None);
+        }
+        let id = uuid().unwrap();
+        let resumed = Start::resume(tool, &id, "/".into()).unwrap();
+        assert_eq!(resumed.args, ["resume", id.as_str()]);
+        assert_eq!(resumed.recorded, Some(id));
+        assert!(Start::resume(tool, "--last", "/".into()).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_thread_requires_one_writer_lock() {
+        let pid = std::process::id();
+        let home = std::env::temp_dir().join(uuid().unwrap());
+        let locks = home.join("thread-writer-locks");
+        std::fs::create_dir_all(&locks).unwrap();
+        assert_eq!(codex_thread(pid, &home), None);
+        let one = std::fs::File::create(locks.join("one.lock")).unwrap();
+        assert_eq!(codex_thread(pid, &home).as_deref(), Some("one"));
+        let two = std::fs::File::create(locks.join("two.lock")).unwrap();
+        assert_eq!(codex_thread(pid, &home), None);
+        drop((one, two));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

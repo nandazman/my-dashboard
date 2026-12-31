@@ -1,7 +1,7 @@
-//! `dash claude [args]` or `dash opencode [args]`: the program in this terminal, but owned by the
+//! `dash <claude|codex|opencode> [args]`: the program in this terminal, but owned by the
 //! dashboard server (port: env PORT, default 4890). This terminal and the dashboard can both type, and
 //! closing this terminal leaves the session running. If the session is closed with the button in the
-//! dashboard, the shell that dash was typed in ends too, so that its tab closes.
+//! dashboard, Windows also closes the shell tab. On Unix, control returns to the shell.
 //! Without a server, or with input or output that is not a terminal, the program runs here as usual.
 
 // Here only for the login secret.
@@ -20,12 +20,11 @@ pub fn hex(bytes: &[u8]) -> String {
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let tool = args.next().and_then(|t| t.into_string().ok());
-    let Some(tool) = tool.filter(|t| t == "claude" || t == "opencode") else {
-        eprintln!("usage: dash claude [arguments]\n       dash opencode [arguments]");
+    let Some(tool) = tool.filter(|t| matches!(t.as_str(), "claude" | "codex" | "opencode")) else {
+        eprintln!("usage: dash <claude|codex|opencode> [arguments]");
         return ExitCode::from(2);
     };
     let args: Vec<_> = args.collect();
-    #[cfg(windows)]
     if console::is_terminal() {
         match owned::run(&tool, &args) {
             Ok(code) => std::process::exit(code),
@@ -43,13 +42,20 @@ fn main() -> ExitCode {
 }
 
 fn run_here(tool: &str, args: &[std::ffi::OsString]) -> std::io::Result<i32> {
+    let mut command = Command::new(skills::program(tool)?);
+    command.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec())
+    }
     #[cfg(windows)]
-    console::leave_ctrl_c_to_the_child();
-    let status = Command::new(skills::program(tool)?).args(args).status()?;
-    Ok(status.code().unwrap_or(1))
+    {
+        console::leave_ctrl_c_to_the_child();
+        Ok(command.status()?.code().unwrap_or(1))
+    }
 }
 
-#[cfg(windows)]
 mod owned {
     use std::{ffi::OsString, sync::mpsc, thread, time::Duration};
 
@@ -67,12 +73,28 @@ mod owned {
     use crate::{
         Error,
         auth::{Access, same},
-        console, shell,
+        console::{self, write},
     };
 
     const CONNECT_TIME: Duration = Duration::from_secs(3);
     /// The last output can come after the news that the program ended.
     const LAST_OUTPUT: Duration = Duration::from_millis(300);
+
+    /// Whether the full-screen view is on after this output. None if the output does not change that.
+    fn full_screen_after(data: &[u8]) -> Option<bool> {
+        let at = data
+            .windows(8)
+            .rposition(|w| w.starts_with(b"\x1b[?1049"))?;
+        Some(data[at + 7] == b'h')
+    }
+
+    /// Turns off what a program that was cut off can leave on: its keyboard and mouse modes, a hidden cursor and colours.
+    fn reset(full_screen: bool) {
+        if full_screen {
+            write(b"\x1b[?1049l");
+        }
+        write(b"\x1b[?9001l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b[<u\x1b[?25h\x1b[0m");
+    }
 
     /// The exit code. An error means that nothing was started.
     #[tokio::main(flavor = "current_thread")]
@@ -108,6 +130,9 @@ mod owned {
 
         let mut size = console::size().unwrap_or((80, 24));
         let first = json!({ "tool": tool, "args": args, "cwd": cwd, "env": env, "cols": size.0, "rows": size.1 });
+        #[cfg(unix)]
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         socket.send(Message::text(first.to_string())).await?;
         let mut waiting = match socket.next().await {
             Some(Ok(Message::Text(text))) if text.starts_with("error ") => {
@@ -117,15 +142,26 @@ mod owned {
             _ => return Err("the dashboard did not start it".into()),
         };
 
-        let shell = shell::Shell::find();
+        #[cfg(windows)]
+        let shell = crate::shell::Shell::find();
+        #[cfg(windows)]
         let raw = console::Raw::enter()?;
+        #[cfg(unix)]
+        let raw = match console::Raw::enter() {
+            Ok(raw) => raw,
+            Err(error) => {
+                // Returning an error here would start the program again in this shell.
+                eprintln!("dash: {error}. The session is running in the dashboard.");
+                return Ok(1);
+            }
+        };
         // Its own thread and no limit: a terminal in which text is being selected takes no output for a while.
         let (output, to_write) = mpsc::channel::<axum::body::Bytes>();
         let writer = thread::spawn(move || {
             let mut full_screen = false;
             for data in to_write {
-                full_screen = console::full_screen_after(&data).unwrap_or(full_screen);
-                console::write(&data);
+                full_screen = full_screen_after(&data).unwrap_or(full_screen);
+                write(&data);
             }
             full_screen
         });
@@ -138,6 +174,13 @@ mod owned {
             }
         });
 
+        #[cfg(unix)]
+        let stop = async {
+            terminate.recv().await;
+        };
+        #[cfg(windows)]
+        let stop = std::future::pending::<()>();
+        tokio::pin!(stop);
         let mut look = interval(Duration::from_millis(200));
         let mut ended: Option<(i32, Instant)> = None;
         let mut closed = false;
@@ -149,6 +192,7 @@ mod owned {
                         Some(Ok(message)) => message,
                         _ => break,
                     },
+                    _ = &mut stop => break,
                     Some(data) = input.recv() => {
                         if socket.send(Message::binary(data)).await.is_err() {
                             break;
@@ -186,10 +230,11 @@ mod owned {
         }
         drop(output);
         let full_screen = writer.join().unwrap_or(false);
-        console::reset(full_screen);
+        reset(full_screen);
         drop(raw);
         Ok(match ended {
             Some(_) if closed => {
+                #[cfg(windows)]
                 if !shell.is_some_and(|shell| shell.end()) {
                     eprintln!(
                         "\ndash: the session was closed in the dashboard. This terminal stays open, because dash was not typed in its shell."
@@ -205,6 +250,67 @@ mod owned {
                 1
             }
         })
+    }
+}
+
+#[cfg(unix)]
+mod console {
+    use std::io::{self, IsTerminal, Read, Write};
+
+    pub fn is_terminal() -> bool {
+        io::stdin().is_terminal() && io::stdout().is_terminal()
+    }
+
+    pub struct Raw(libc::termios);
+
+    impl Raw {
+        pub fn enter() -> io::Result<Self> {
+            let mut saved = std::mem::MaybeUninit::uninit();
+            // SAFETY: tcgetattr initializes saved on success. The changed copy lives through tcsetattr.
+            unsafe {
+                if libc::tcgetattr(libc::STDIN_FILENO, saved.as_mut_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let saved = saved.assume_init();
+                let mut raw = saved;
+                libc::cfmakeraw(&mut raw);
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self(saved))
+            }
+        }
+    }
+
+    impl Drop for Raw {
+        fn drop(&mut self) {
+            // SAFETY: saved by tcgetattr on this terminal.
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) };
+        }
+    }
+
+    pub fn size() -> Option<(u16, u16)> {
+        let mut size = std::mem::MaybeUninit::<libc::winsize>::uninit();
+        // SAFETY: TIOCGWINSZ writes a winsize on success.
+        unsafe {
+            if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, size.as_mut_ptr()) != 0 {
+                return None;
+            }
+            let size = size.assume_init();
+            Some((size.ws_col, size.ws_row))
+        }
+    }
+
+    pub fn read() -> Option<Vec<u8>> {
+        let mut data = vec![0; 4096];
+        let len = io::stdin().read(&mut data).ok()?;
+        data.truncate(len);
+        (len > 0).then_some(data)
+    }
+
+    pub fn write(data: &[u8]) {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(data).and_then(|_| out.flush());
     }
 }
 
@@ -340,22 +446,6 @@ mod console {
             }
             data = &data[written as usize..];
         }
-    }
-
-    /// Whether the full-screen view is on after this output. None if the output does not change that.
-    pub fn full_screen_after(data: &[u8]) -> Option<bool> {
-        let at = data
-            .windows(8)
-            .rposition(|w| w.starts_with(b"\x1b[?1049"))?;
-        Some(data[at + 7] == b'h')
-    }
-
-    /// Turns off what a program that was cut off can leave on: its keyboard and mouse modes, a hidden cursor and colours.
-    pub fn reset(full_screen: bool) {
-        if full_screen {
-            write(b"\x1b[?1049l");
-        }
-        write(b"\x1b[?9001l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b[<u\x1b[?25h\x1b[0m");
     }
 
     pub fn leave_ctrl_c_to_the_child() {
