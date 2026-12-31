@@ -22,7 +22,12 @@ use tokio::sync::{
 };
 
 /// Output replayed to a client that attaches. Older output is dropped.
-pub const REPLAY_LIMIT: usize = 1024 * 1024;
+// ponytail: byte backstop for huge single lines and TUI streams with few line ends;
+// REPLAY_LINES is the real retention. Raise this if 5000 ANSI-heavy lines hit it first.
+pub const REPLAY_LIMIT: usize = 8 * 1024 * 1024;
+
+/// The lines kept for a reconnect, matching the client scrollback in public/term.js.
+const REPLAY_LINES: usize = 5000;
 
 const REDRAW_PAUSE: Duration = Duration::from_millis(500);
 
@@ -228,7 +233,7 @@ impl Session {
                 }
                 let mut s = reader_shared.lock().unwrap();
                 let applied = s.applied;
-                s.replay.push(applied, &data, REPLAY_LIMIT);
+                s.replay.push(applied, &data, REPLAY_LIMIT, REPLAY_LINES);
                 s.show(&data);
                 s.active = crate::js::now();
                 let _ = s.events.send(Event::Output(data.into()));
@@ -477,6 +482,7 @@ fn blank(size: PtySize) -> vt100::Parser {
 struct Replay {
     parts: VecDeque<(PtySize, VecDeque<u8>)>,
     len: usize,
+    lines: usize,
     truncated: bool,
 }
 
@@ -512,22 +518,27 @@ impl Replay {
     }
 
     /// Appends `data`; over `limit`, drops from the front up to the next line start so that a replay
-    /// does not begin inside an escape sequence or a UTF-8 character.
-    fn push(&mut self, size: PtySize, data: &[u8], limit: usize) {
+    /// does not begin inside an escape sequence or a UTF-8 character. Keeps at most `line_limit`
+    /// line ends, so a reconnect restores what the client's scrollback held.
+    fn push(&mut self, size: PtySize, data: &[u8], limit: usize, line_limit: usize) {
         match self.parts.back_mut() {
             Some((last, part)) if *last == size => part.extend(data),
             _ => self.parts.push_back((size, data.iter().copied().collect())),
         }
         self.len += data.len();
-        while self.len > limit {
+        self.lines += data.iter().filter(|&&b| b == b'\n').count();
+        while self.len > limit || self.lines > line_limit {
             self.truncated = true;
-            let over = self.len - limit;
+            let over = self.len.saturating_sub(limit);
             let (_, part) = self.parts.front_mut().unwrap();
-            let cut = part
-                .iter()
-                .skip(over)
-                .position(|&b| b == b'\n')
-                .map_or(over.min(part.len()), |i| over + i + 1);
+            let cut = match part.iter().skip(over).position(|&b| b == b'\n') {
+                Some(i) => over + i + 1,
+                // No line end in this part: the byte cap cuts mid-line to stay bounded;
+                // the line cap drops the part, its line continues in the next one.
+                None if over > 0 => over.min(part.len()),
+                None => part.len(),
+            };
+            self.lines -= part.iter().take(cut).filter(|&&b| b == b'\n').count();
             part.drain(..cut);
             self.len -= cut;
             if part.is_empty() {
@@ -583,10 +594,10 @@ mod tests {
         let mut live = blank(size(80, 24));
         let setup = b"\x1b[?1002h\x1b[?1006h\n";
         live.process(setup);
-        replay.push(size(80, 24), setup, 12);
+        replay.push(size(80, 24), setup, 12, REPLAY_LINES);
         assert!(replay.truncated && replay.parts.is_empty());
         assert_eq!(replay.snapshot(live.screen(), size(80, 24)).len(), 1);
-        replay.push(size(80, 24), b"recent\n", 12);
+        replay.push(size(80, 24), b"recent\n", 12, REPLAY_LINES);
         let mut client = blank(size(80, 24));
         for (_, _, data) in replay.snapshot(live.screen(), size(80, 24)) {
             client.process(&data);
@@ -607,7 +618,7 @@ mod tests {
         for i in 0..100 {
             // The size changes now and then, also inside what is kept at the end.
             let line = format!("line {i}\n");
-            replay.push(size(80 + i / 3, 24), line.as_bytes(), 50);
+            replay.push(size(80 + i / 3, 24), line.as_bytes(), 50, REPLAY_LINES);
             assert!(replay.len <= 50);
         }
         assert!(replay.truncated && replay.parts.len() > 1);
@@ -620,5 +631,30 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.starts_with("line "), "{text:?}");
         assert!(text.ends_with("line 99\n"), "{text:?}");
+    }
+
+    #[test]
+    fn replay_keeps_the_scrollback_lines() {
+        let mut replay = Replay::default();
+        // A size change inside a line: the first part has no line end of its own.
+        replay.push(size(80, 24), b"half a line", usize::MAX, 2);
+        replay.push(size(100, 24), b" and a half\n", usize::MAX, 2);
+        for i in 0..3 {
+            let line = format!("line {i}\n");
+            replay.push(size(100, 24), line.as_bytes(), usize::MAX, 2);
+        }
+        assert!(replay.truncated);
+        assert_eq!(replay.lines, 2);
+        let bytes: Vec<u8> = replay
+            .parts
+            .into_iter()
+            .flat_map(|(_, part)| part)
+            .collect();
+        assert_eq!(String::from_utf8(bytes).unwrap(), "line 1\nline 2\n");
+
+        // The byte cap still bounds one huge line without a line end.
+        let mut huge = Replay::default();
+        huge.push(size(80, 24), &[b'x'; 100], 50, 2);
+        assert_eq!(huge.len, 50);
     }
 }

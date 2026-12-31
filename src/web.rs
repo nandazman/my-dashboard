@@ -1,6 +1,7 @@
 //! The two pages and the API of the Sessions page.
 
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -20,13 +21,15 @@ use serde_json::{Value, json};
 
 use crate::{
     asks::{self, Refused},
-    auth::{self, Access, same},
+    auth::{self, Access, Device, Remote, same},
     codex, codex_refs, files,
     hidden::Hidden,
     history::Ask,
     js,
+    layout::{Layout, Layouts, Unsaved},
     live::LiveReader,
     opencode::Opencode,
+    pick,
     refs::{self, List},
     runs::{Histories, Live, Scan, Scanner, Session},
     stop,
@@ -53,6 +56,11 @@ pub struct Sessions {
     lists: Mutex<Vec<(String, Arc<List>)>>,
     histories: Mutex<Histories>,
     hidden: Mutex<Hidden>,
+    layouts: Mutex<Layouts>,
+    /// Held while the folder dialog is open, so that there is only one.
+    dialog: tokio::sync::Mutex<()>,
+    /// The folders that the user picked in the dialog: the only paths that a request may name.
+    picked: Mutex<HashSet<String>>,
 }
 
 type App = Arc<Sessions>;
@@ -78,6 +86,9 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
         lists: Mutex::default(),
         histories: Mutex::default(),
         hidden: Mutex::new(Hidden::load(auth::folder().join("hidden-sessions.json"))),
+        layouts: Mutex::new(Layouts::load(auth::folder().join("layout.json"))),
+        dialog: tokio::sync::Mutex::default(),
+        picked: Mutex::default(),
     });
     let asset = |content_type: &'static str, body: &'static str| {
         get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) })
@@ -99,6 +110,10 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
         .route("/refs.js", asset(SCRIPT, include_str!("../public/refs.js")))
         .route("/draw.js", asset(SCRIPT, include_str!("../public/draw.js")))
         .route("/md.js", asset(SCRIPT, include_str!("../public/md.js")))
+        .route(
+            "/panes.js",
+            asset(SCRIPT, include_str!("../public/panes.js")),
+        )
         .route("/term.js", asset(SCRIPT, include_str!("../public/term.js")))
         .route(
             "/vendor/xterm.js",
@@ -126,11 +141,13 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
         .route("/api/history", get(history))
         .route("/api/file", get(file))
         .route("/api/open-session", any(post_session))
+        .route("/api/pick-folder", any(post_pick))
         .route("/api/stop", any(post_stop))
         .route("/api/close-session", any(post_close))
         .route("/api/answer", any(post_answer))
         .route("/api/message", any(post_message))
         .route("/api/hide", any(post_hide))
+        .route("/api/layout", any(post_layout))
         .route(asks::HOOK_PATH, post(hold_prompt))
         .route("/api/open-folder", any(post_folder))
         .route("/api/open-file", any(post_file))
@@ -140,13 +157,46 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> Router {
 pub struct Gate {
     pub port: u16,
     pub access: Arc<Access>,
+    /// None if only this computer may come in.
+    pub remote: Option<Remote>,
+}
+
+/// Whether `tailscale serve` or another proxy passed this request on. serve always sets X-Forwarded-Host,
+/// and removes the Tailscale-User-* headers that the client sent.
+fn proxied(headers: &HeaderMap) -> bool {
+    headers.keys().map(HeaderName::as_str).any(|name| {
+        name == "forwarded" || name.starts_with("x-forwarded-") || name.starts_with("tailscale-")
+    })
+}
+
+/// What a page of this server sends as Origin. The guard has checked the Host: a .ts.net name is only there in
+/// a remote request, and those come over HTTPS.
+pub fn own_origin(headers: &HeaderMap) -> String {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let host = host.unwrap_or("");
+    let scheme = if host.ends_with(".ts.net") {
+        "https"
+    } else {
+        "http"
+    };
+    format!("{scheme}://{host}")
 }
 
 /// In front of every address.
-pub async fn guard(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> Response {
+pub async fn guard(State(gate): State<Arc<Gate>>, mut request: Request, next: Next) -> Response {
     let api = request.uri().path().starts_with("/api/");
     let mut response = match admit(&gate, &request, api) {
-        Ok(()) => next.run(request).await,
+        Ok(None) => next.run(request).await,
+        Ok(Some(device)) => {
+            let extensions = request.extensions_mut();
+            extensions.insert(device.clone());
+            extensions.insert(skills::HostChecked);
+            tokio::select! {
+                response = next.run(request) => response,
+                // Its body can still be on the way.
+                () = device.revoked() => not_logged_in(api, true),
+            }
+        }
         Err(mut refused) => {
             // A client that never reads its answers cannot keep a connection.
             let close = HeaderValue::from_static("close");
@@ -168,8 +218,8 @@ pub async fn guard(State(gate): State<Arc<Gate>>, request: Request, next: Next) 
     response
 }
 
-/// Err holds the answer to a request that goes no further.
-fn admit(gate: &Gate, request: &Request, api: bool) -> Result<(), Box<Response>> {
+/// Ok holds the device of a remote request. Err holds the answer to a request that goes no further.
+fn admit(gate: &Gate, request: &Request, api: bool) -> Result<Option<Device>, Box<Response>> {
     let refuse = |response: Response| Err(Box::new(response));
     // An unreadable value is not the same as a missing one, so it becomes "".
     let text = |name| {
@@ -178,10 +228,22 @@ fn admit(gate: &Gate, request: &Request, api: bool) -> Result<(), Box<Response>>
     };
     let path = request.uri().path();
     let read = matches!(*request.method(), Method::GET | Method::HEAD);
+    let remote = gate.remote.as_ref();
+    let remote = remote.filter(|_| proxied(request.headers()));
+    if let Some(remote) = remote {
+        // serve passes on the Host that the client sent, so another device can also name 127.0.0.1 here.
+        let right = text("host") == Some(&remote.host)
+            && text("tailscale-user-login") == Some(&remote.user)
+            && path != "/ws/dash"
+            && path != asks::HOOK_PATH;
+        if !right {
+            return refuse(StatusCode::FORBIDDEN.into_response());
+        }
+    }
     // The Host check stops a web page from reaching this through DNS rebinding.
     let port = gate.port;
     let own = format!("127.0.0.1:{port}");
-    if text("host") != Some(&own) {
+    if remote.is_none() && text("host") != Some(&own) {
         // Another program can answer for "localhost" on [::1], so only 127.0.0.1 is used.
         if text("host") == Some(&format!("localhost:{port}")) && read && !api {
             let to = [(header::LOCATION, format!("http://{own}{path}"))];
@@ -195,7 +257,7 @@ fn admit(gate: &Gate, request: &Request, api: bool) -> Result<(), Box<Response>>
         let known = text("origin").is_none()
             && text(crate::DASH_CODE).is_some_and(|code| gate.access.redeem_dash(code));
         return if known {
-            Ok(())
+            Ok(None)
         } else {
             refuse(StatusCode::UNAUTHORIZED.into_response())
         };
@@ -203,11 +265,18 @@ fn admit(gate: &Gate, request: &Request, api: bool) -> Result<(), Box<Response>>
 
     if path == asks::HOOK_PATH && text("origin").is_none() {
         // hold_prompt checks the secret, which works for nothing else.
-        return Ok(());
+        return Ok(None);
     }
 
-    let mut cookies = request.headers().get_all(header::COOKIE).iter();
-    let known = cookies.any(|c| c.to_str().is_ok_and(|c| gate.access.known(c)));
+    let cookies = request.headers().get_all(header::COOKIE).iter();
+    let mut cookies = cookies.filter_map(|c| c.to_str().ok());
+    // The login of this computer is the same for every browser, so it does not count for a remote one.
+    let (known, device) = if remote.is_some() {
+        let device = cookies.find_map(|c| gate.access.device(c));
+        (device.is_some(), device)
+    } else {
+        (cookies.any(|c| gate.access.known(c)), None)
+    };
     if path == "/login" && read {
         let query = request.uri().query().unwrap_or("");
         let code = query.split('&').find_map(|p| p.strip_prefix("code="));
@@ -215,26 +284,37 @@ fn admit(gate: &Gate, request: &Request, api: bool) -> Result<(), Box<Response>>
         if known {
             return refuse((StatusCode::FOUND, to).into_response());
         }
-        if code.is_some_and(|code| gate.access.redeem(code)) {
-            let cookie = [(header::SET_COOKIE, gate.access.cookie())];
+        let access = &gate.access;
+        let cookie = if remote.is_some() {
+            let right = code.is_some_and(|code| access.redeem_remote(code));
+            right.then(|| access.new_device(text("user-agent").unwrap_or("")))
+        } else {
+            let right = code.is_some_and(|code| access.redeem(code));
+            right.then(|| Ok(access.cookie()))
+        };
+        if let Some(cookie) = cookie {
+            let Ok(cookie) = cookie else {
+                return refuse(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            };
+            let cookie = [(header::SET_COOKIE, cookie)];
             return refuse((StatusCode::FOUND, to, cookie).into_response());
         }
     }
     if !known {
-        return refuse(not_logged_in(api));
+        return refuse(not_logged_in(api, remote.is_some()));
     }
 
     // These stop another site from calling or embedding the API.
     // A POST has its own Origin check, with a message for the page.
-    let own_origin = text("origin").is_none_or(|o| o.strip_prefix("http://") == Some(&own));
+    let own_origin = text("origin").is_none_or(|o| o == own_origin(request.headers()));
     let own_site = matches!(text("sec-fetch-site"), None | Some("same-origin" | "none"));
     if api && request.method() != Method::POST && !(own_origin && own_site) {
         return refuse(StatusCode::FORBIDDEN.into_response());
     }
-    Ok(())
+    Ok(device)
 }
 
-fn not_logged_in(api: bool) -> Response {
+fn not_logged_in(api: bool, remote: bool) -> Response {
     let uncached = [(header::CACHE_CONTROL, "no-store")];
     if api {
         let body = Json(json!({ "message": "Log in first." }));
@@ -249,7 +329,11 @@ fn not_logged_in(api: bool) -> Response {
     ];
     let html = include_str!("../public/login.html").replacen(
         "{{LINK_COMMAND}}",
-        "agent-dashboard-rs --link",
+        if remote {
+            "agent-dashboard-rs --remote-link"
+        } else {
+            "agent-dashboard-rs --link"
+        },
         1,
     );
     (StatusCode::UNAUTHORIZED, uncached, headers, html).into_response()
@@ -427,7 +511,13 @@ async fn runs(State(app): State<App>) -> Response {
     #[derive(Serialize)]
     struct Body {
         sessions: Vec<Session>,
+        layout: Layout,
     }
+    // First, so that every terminal in it is among the sessions.
+    let layout = {
+        let layouts = app.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        layouts.now()
+    };
     let mut sessions = app.sessions().await;
     sessions.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
     {
@@ -436,7 +526,10 @@ async fn runs(State(app): State<App>) -> Response {
             session.hidden = hidden.has(&session.id);
         }
     }
-    Json(Body { sessions }).into_response()
+    let shown = sessions.iter().filter(|s| !s.hidden);
+    let shown = shown.filter_map(|s| Some(s.terminal.as_ref()?.id.clone()));
+    let layout = layout.keep(&shown.collect());
+    Json(Body { sessions, layout }).into_response()
 }
 
 fn param<'a>(query: &'a Pairs, name: &str) -> &'a str {
@@ -608,7 +701,7 @@ async fn guarded(
     if method != Method::POST {
         return fail(StatusCode::METHOD_NOT_ALLOWED, "POST only.");
     }
-    if text("origin") != format!("http://{}", text("host")) {
+    if text("origin") != own_origin(headers) {
         return fail(StatusCode::FORBIDDEN, "Wrong origin.");
     }
     if !same(text("x-open-token"), token) {
@@ -653,6 +746,41 @@ fn started(result: Result<Arc<Terminal>, Reply>) -> Response {
         Ok(terminal) => Json(json!({ "terminal": terminal.id })).into_response(),
         Err(refused) => answer(refused),
     }
+}
+
+/// The answer names the folder, or null after Cancel.
+async fn post_pick(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let picked = match guarded(&app.token, method, &headers, body).await {
+        Ok(_) => pick_folder(&app).await,
+        Err(refused) => Err(refused),
+    };
+    match picked {
+        Ok(folder) => Json(json!({ "folder": folder })).into_response(),
+        Err(refused) => answer(refused),
+    }
+}
+
+async fn pick_folder(app: &App) -> Result<Option<String>, Reply> {
+    let Ok(_only) = app.dialog.try_lock() else {
+        let message = "The folder window is already open.";
+        return Err((StatusCode::CONFLICT, message.into()));
+    };
+    let picked = pick::ask().await.map_err(|e| {
+        let message = format!("Could not choose a folder: {e}");
+        (StatusCode::INTERNAL_SERVER_ERROR, message)
+    })?;
+    let Some(dir) = picked else {
+        return Ok(None);
+    };
+    let dir = files::for_session(&dir).map_err(|why| (StatusCode::CONFLICT, why.into()))?;
+    let mut known = app.picked.lock().unwrap_or_else(|e| e.into_inner());
+    known.insert(dir.clone());
+    Ok(Some(dir))
 }
 
 async fn post_folder(
@@ -737,19 +865,23 @@ async fn post_close(
     })
 }
 
-/// Ends Claude, Codex or opencode in a terminal of this server. It is named by terminal, not by session:
+/// Ends the program in a terminal of this server. It is named by terminal, not by session:
 /// Claude Code can go on to another session in the same terminal.
 async fn close_session(app: &App, body: &Value) -> Reply {
     let terminal = app
         .terminals
         .running(body["terminal"].as_str().unwrap_or(""));
-    let Some(terminal) = terminal.filter(|t| t.tool != Tool::Shell) else {
+    let Some(terminal) = terminal else {
         let message = "That session does not run in this app.";
         return (StatusCode::NOT_FOUND, message.into());
     };
+    let closed = match terminal.tool {
+        Tool::Shell => "Shell closed.",
+        _ => "Session closed.",
+    };
     // On its own, so that a page that goes away does not leave it half closed.
     match tokio::spawn(async move { terminal.end().await }).await {
-        Ok(true) => (StatusCode::OK, "Session closed.".into()),
+        Ok(true) => (StatusCode::OK, closed.into()),
         Ok(false) => {
             let message = "It did not end. Try again, or end it in its terminal.";
             (StatusCode::INTERNAL_SERVER_ERROR, message.into())
@@ -917,6 +1049,45 @@ async fn hide_sessions(app: &App, mut body: Value) -> Reply {
     }
 }
 
+/// The answer has the layout that counts now, also if this change was too late.
+async fn post_layout(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let body = match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => body,
+        Err(refused) => return answer(refused),
+    };
+    let wrong = "That is not a layout of panes.";
+    let Ok(next) = serde_json::from_value::<Layout>(body) else {
+        return answer((StatusCode::BAD_REQUEST, wrong.into()));
+    };
+    let save = move || {
+        let known = app.terminals.ids();
+        let mut layouts = app.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = layouts.set(next, &known);
+        (saved, layouts.now().keep(&known))
+    };
+    let Some((saved, layout)) = blocking(save).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match saved {
+        Ok(()) => Json(json!({ "layout": layout })).into_response(),
+        Err(Unsaved::Stale) => {
+            let message = "Another window changed the panes first.";
+            let body = json!({ "message": message, "layout": layout });
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
+        Err(Unsaved::Wrong) => answer((StatusCode::BAD_REQUEST, wrong.into())),
+        Err(Unsaved::File(e)) => {
+            let message = format!("The layout of the panes could not be saved: {e}");
+            answer((StatusCode::INTERNAL_SERVER_ERROR, message))
+        }
+    }
+}
+
 async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
     let fail = |status, message: &str| Err((status, message.to_string()));
     if body["resume"] == true {
@@ -936,14 +1107,26 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
         let message = format!("The prompt is over {MAX_PROMPT} characters.");
         return fail(StatusCode::PAYLOAD_TOO_LARGE, &message);
     }
-    // The folder comes from the logs, by session id. A path in the request is never used.
-    let sessions = app.recorded_sessions(app.live.read().await).await;
-    let Some(known) = sessions.into_iter().find(|s| body["session"] == *s.id) else {
-        return fail(StatusCode::NOT_FOUND, "Unknown session.");
-    };
-    let Some(cwd) = known.cwd else {
-        let message = "The folder of that session no longer exists.";
-        return fail(StatusCode::CONFLICT, message);
+    // "Terminal here": the folder is that of the named terminal, whatever else the request names.
+    let beside = body["terminal"].as_str().filter(|_| tool == Tool::Shell);
+    let cwd = if let Some(id) = beside {
+        let Some(cwd) = app.terminals.folder(id) else {
+            return fail(StatusCode::NOT_FOUND, "Unknown terminal.");
+        };
+        cwd
+    } else if let Some(dir) = body["folder"].as_str() {
+        picked_folder(app, dir)?
+    } else {
+        // The folder comes from the logs, by session id.
+        let sessions = app.recorded_sessions(app.live.read().await).await;
+        let Some(known) = sessions.into_iter().find(|s| body["session"] == *s.id) else {
+            return fail(StatusCode::NOT_FOUND, "Unknown session.");
+        };
+        let Some(cwd) = known.cwd else {
+            let message = "The folder of that session no longer exists.";
+            return fail(StatusCode::CONFLICT, message);
+        };
+        cwd
     };
     let not_started = |e: crate::Error| {
         let message = format!("Could not start {}: {e}", tool.name());
@@ -951,6 +1134,24 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
     };
     let start = Start::fresh(tool, prompt, cwd).map_err(not_started)?;
     app.terminals.start(start).await.map_err(not_started)
+}
+
+/// A path in the request only counts if the user picked it in the dialog of this server.
+fn picked_folder(app: &App, dir: &str) -> Result<String, Reply> {
+    let known = app.picked.lock().unwrap_or_else(|e| e.into_inner());
+    if !known.contains(dir) {
+        let message = "Choose that folder with “Open folder…” first.";
+        return Err((StatusCode::NOT_FOUND, message.into()));
+    }
+    // It can be gone, or a link to another place by now.
+    match files::for_session(dir) {
+        Ok(real) if real == dir => Ok(real),
+        Ok(_) => Err((
+            StatusCode::CONFLICT,
+            "That folder has moved. Choose it again.".into(),
+        )),
+        Err(why) => Err((StatusCode::CONFLICT, why.into())),
+    }
 }
 
 /// Only the id comes from the request: the program and the folder are those of the listed session.

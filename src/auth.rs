@@ -9,7 +9,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -20,6 +20,10 @@ use crate::{Error, hex};
 const LINK_MS: u64 = 10 * 60 * 1000;
 const COOKIE: &str = "agent-dashboard";
 const YEAR: u32 = 365 * 24 * 60 * 60;
+/// Of a remote device. With this prefix a browser takes it only over HTTPS and only from this host.
+const DEVICE_COOKIE: &str = "__Host-agent-dashboard-device";
+/// How long an open connection of a revoked device can last.
+const REVOKED_CHECK: Duration = Duration::from_secs(1);
 
 /// The folder of the dashboard for data that only this user can read.
 pub fn folder() -> PathBuf {
@@ -117,6 +121,95 @@ pub fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// Who may come in through `tailscale serve`.
+pub struct Remote {
+    /// The name of this computer in the tailnet.
+    pub host: String,
+    /// The Tailscale login of the user.
+    pub user: String,
+}
+
+impl Remote {
+    /// None if neither is set. An error also means that only this computer gets in.
+    pub fn from_env() -> Result<Option<Self>, Error> {
+        const HOST: &str = "AGENT_DASHBOARD_REMOTE_HOST";
+        const USER: &str = "AGENT_DASHBOARD_REMOTE_USER";
+        let get = |name| std::env::var(name).unwrap_or_default().trim().to_string();
+        // Tailscale prints the name with a dot at the end.
+        let host = get(HOST).trim_end_matches('.').to_ascii_lowercase();
+        let user = get(USER);
+        if host.is_empty() && user.is_empty() {
+            return Ok(None);
+        }
+        let right = |name: &str| {
+            let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.');
+            !name.is_empty() && name.bytes().all(plain)
+        };
+        if user.is_empty() || !host.strip_suffix(".ts.net").is_some_and(right) {
+            let why = format!(
+                "set both {HOST} (a name that ends in .ts.net) and {USER} (your Tailscale login)"
+            );
+            return Err(why.into());
+        }
+        Ok(Some(Self { host, user }))
+    }
+}
+
+fn devices_folder() -> PathBuf {
+    folder().join("remote-devices")
+}
+
+/// The login of one remote device. It counts while its file exists, so any process of this user can revoke it.
+#[derive(Clone)]
+pub struct Device {
+    pub id: String,
+}
+
+impl Device {
+    fn parse(id: &str) -> Option<Self> {
+        // The id becomes a file name.
+        is_hex(id, 32).then(|| Self { id: id.into() })
+    }
+
+    fn file(&self) -> PathBuf {
+        devices_folder().join(&self.id)
+    }
+
+    /// Ends when the device is revoked.
+    pub async fn revoked(&self) {
+        while self.file().is_file() {
+            tokio::time::sleep(REVOKED_CHECK).await;
+        }
+    }
+
+    pub fn revoke(id: &str) -> Result<(), Error> {
+        let device = Self::parse(id).ok_or("That is not the ID of a device.")?;
+        fs::remove_file(device.file()).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => "No device has that ID.".into(),
+            _ => e.into(),
+        })
+    }
+
+    /// Each device, when it logged in and what its browser called itself then.
+    pub fn all() -> io::Result<Vec<(Self, SystemTime, String)>> {
+        let files = match fs::read_dir(devices_folder()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            files => files?,
+        };
+        let mut all = Vec::new();
+        for file in files {
+            let file = file?;
+            if let Some(device) = file.file_name().to_str().and_then(Self::parse) {
+                // A file that cannot be read still is a login, so it is listed.
+                let about = fs::read_to_string(file.path()).unwrap_or_default();
+                all.push((device, file.metadata()?.modified()?, about));
+            }
+        }
+        all.sort_by_key(|(_, made, _)| *made);
+        Ok(all)
+    }
+}
+
 pub struct Access {
     secret: String,
     port: u16,
@@ -148,6 +241,13 @@ impl Access {
         Ok(format!("http://127.0.0.1:{}/login?code={code}", self.port))
     }
 
+    /// As `link`, but for a device that comes in through `tailscale serve`. Neither link works in place of the other.
+    #[allow(dead_code)] // not in dash
+    pub fn remote_link(&self, remote: &Remote) -> Result<String, Error> {
+        let code = self.code("remote", now(), &random(16)?);
+        Ok(format!("https://{}/login?code={code}", remote.host))
+    }
+
     /// What `dash` shows the server. A login cookie is not enough for that, so a page cannot do it.
     #[allow(dead_code)] // the server only checks it
     pub fn dash_code(&self) -> Result<String, Error> {
@@ -170,6 +270,10 @@ impl Access {
     /// True once per link. Links from before this start are refused, because what was used then is forgotten.
     pub fn redeem(&self, code: &str) -> bool {
         self.redeem_at("link", code, now())
+    }
+
+    pub fn redeem_remote(&self, code: &str) -> bool {
+        self.redeem_at("remote", code, now())
     }
 
     pub fn redeem_dash(&self, code: &str) -> bool {
@@ -198,17 +302,46 @@ impl Access {
 
     /// Whether a Cookie header holds the login.
     pub fn known(&self, header: &str) -> bool {
-        header.split(';').any(|part| {
-            part.split_once('=').is_some_and(|(name, value)| {
-                name.trim() == COOKIE && same(value.trim(), &self.pass)
-            })
+        values(header, COOKIE).any(|value| same(value, &self.pass))
+    }
+
+    /// The remote device whose login a Cookie header holds, if it is not revoked.
+    pub fn device(&self, header: &str) -> Option<Device> {
+        values(header, DEVICE_COOKIE).find_map(|value| {
+            let (id, pass) = value.split_once('.')?;
+            let device = Device::parse(id)?;
+            (same(pass, &self.device_pass(id)) && device.file().is_file()).then_some(device)
         })
+    }
+
+    fn device_pass(&self, id: &str) -> String {
+        sign(&self.secret, &format!("device {id}"))
+    }
+
+    /// Makes a login for a remote device and gives its cookie. `about` is for the list of devices.
+    pub fn new_device(&self, about: &str) -> Result<String, Error> {
+        let device = Device { id: random(16)? };
+        fs::create_dir_all(devices_folder())?;
+        let about: String = about.chars().take(200).collect();
+        fs::File::create_new(device.file())?.write_all(about.as_bytes())?;
+        let (id, pass) = (&device.id, self.device_pass(&device.id));
+        Ok(format!(
+            "{DEVICE_COOKIE}={id}.{pass}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={YEAR}"
+        ))
     }
 
     pub fn cookie(&self) -> String {
         let pass = &self.pass;
         format!("{COOKIE}={pass}; HttpOnly; SameSite=Strict; Path=/; Max-Age={YEAR}")
     }
+}
+
+/// The values that a Cookie header has for a name.
+fn values<'a>(header: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
+    header.split(';').filter_map(move |part| {
+        let (own, value) = part.split_once('=')?;
+        (own.trim() == name).then(|| value.trim())
+    })
 }
 
 fn sign(secret: &str, text: &str) -> String {

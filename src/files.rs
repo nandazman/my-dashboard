@@ -247,6 +247,19 @@ pub fn local_folder(dir: &str) -> Option<String> {
     Path::new(&local_path(dir)?).is_dir().then(|| dir.into())
 }
 
+/// The real path of a folder that the user picked for a new session, or why it cannot be used.
+/// Files in the folder of a session get a preview, so a folder that holds too much is refused.
+pub fn for_session(dir: &str) -> Result<String, &'static str> {
+    let real = local_path(dir).filter(|real| Path::new(real).is_dir());
+    let real = real.ok_or("That folder no longer exists, or is not on this computer.")?;
+    if is_broad(Path::new(&real)) {
+        return Err(
+            "A whole drive, or a folder that holds your user profile, is too much for a session. Choose a folder inside it.",
+        );
+    }
+    Ok(real)
+}
+
 /// Explorer runs a file it is given, so pass only a folder from folder_of().
 /// OPEN_FOLDER_CMD, a JSON array, replaces Explorer in tests.
 pub fn open_folder(dir: &str) -> io::Result<()> {

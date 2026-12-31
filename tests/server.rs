@@ -66,6 +66,10 @@ impl Server {
     }
 
     fn start_as(program: &Path, folder: Option<&Path>) -> Self {
+        Self::start_with(program, folder, &[])
+    }
+
+    fn start_with(program: &Path, folder: Option<&Path>, env: &[(&str, &str)]) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
         let home = std::env::temp_dir().join(format!("terminal-{}-{n}", std::process::id()));
@@ -98,6 +102,9 @@ impl Server {
             .env("OPEN_SESSION_CMD", r#"["/bin/sh","-c","exec /bin/sh -i"]"#);
         let mut process = command
             .current_dir(folder.unwrap_or(&home))
+            .env_remove("AGENT_DASHBOARD_REMOTE_HOST")
+            .env_remove("AGENT_DASHBOARD_REMOTE_USER")
+            .envs(env.iter().copied())
             .env("PORT", "0")
             .env("CODEX_THREAD_ID", "parent")
             .env("CLAUDECODE", "1")
@@ -314,6 +321,55 @@ async fn linux_terminal_accepts_input_resizes_and_closes() {
     assert_eq!(server.close(&server.terminal), 200);
     read_text(&mut socket, "exit 0").await;
     assert_eq!(server.close(&server.terminal), 404);
+}
+
+#[tokio::test]
+async fn a_shell_beside_a_terminal_closes_and_leaves_that_running() {
+    let mut server = Server::start();
+    let source = server.terminal.clone();
+    let body = json!({ "tool": "shell", "terminal": source });
+    let (status, body) = server.post("/api/open-session", body);
+    assert_eq!(status, 200, "{body}");
+    server.terminal = body["terminal"].as_str().unwrap().into();
+    let mut shell = server.attach().await;
+    send_line(&mut shell, if cfg!(windows) { "cd" } else { "pwd" }).await;
+    let folder = server.home.file_name().unwrap().to_str().unwrap();
+    read_until(&mut shell, folder).await;
+    assert_eq!(server.close(&server.terminal), 200);
+    read_text(&mut shell, "exit 0").await;
+    assert_eq!(server.close(&server.terminal), 404);
+    server.terminal = source;
+    let mut socket = server.attach().await;
+    send_line(&mut socket, "echo al''ive").await;
+    read_until(&mut socket, if cfg!(windows) { "al''ive" } else { "alive" }).await;
+}
+
+#[tokio::test]
+async fn a_layout_holds_only_terminals_that_are_here() {
+    let server = Server::start();
+    let (first, second) = (&server.terminal, server.open_tool("shell").unwrap());
+    let split = |rev: u64, other: &str| {
+        let pane = |id: &str, terminal: &str| json!({ "id": id, "terminal": terminal });
+        let root =
+            json!({ "dir": "column", "ratio": 0.3, "a": pane("1", first), "b": pane("2", other) });
+        json!({ "rev": rev, "tabs": [{ "id": "t", "name": "here", "root": root }] })
+    };
+    let shown = || {
+        let answer = get(server.port, "/api/runs", &server.cookie);
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<Value>(body).unwrap()["layout"].take()
+    };
+    assert_eq!(server.post("/api/layout", split(0, first)).0, 400);
+    let (status, body) = server.post("/api/layout", split(0, &second));
+    assert_eq!((status, &body["layout"]), (200, &split(1, &second)));
+    assert_eq!(shown(), split(1, &second));
+    // The late window gets what counts now, and changes nothing.
+    let (status, body) = server.post("/api/layout", split(0, first));
+    assert_eq!((status, &body["layout"]), (409, &split(1, &second)));
+    let (status, body) = server.post("/api/layout", split(1, "unknown"));
+    let alone = json!({ "id": "1", "terminal": first });
+    assert_eq!((status, &body["layout"]["tabs"][0]["root"]), (200, &alone));
+    assert_eq!(shown()["rev"], 2);
 }
 
 /// Silent clients keep their place only until the second ping.
@@ -719,7 +775,16 @@ async fn closes_a_session_with_all_it_started() {
     let running = start_apart(&mut socket).await;
     let shell = server.open_tool("shell").unwrap();
     let kept = server.open().unwrap();
-    assert_eq!((server.close(&shell), server.close("x")), (404, 404));
+    assert_eq!(server.close("x"), 404);
+    // A shell closes in the same way, and only that shell.
+    let session = std::mem::replace(&mut server.terminal, shell.clone());
+    let mut own = server.attach().await;
+    let started = start_apart(&mut own).await;
+    assert_eq!(server.close(&shell), 200);
+    assert!(!started() && running());
+    read_text(&mut own, "exit 0").await;
+    assert_eq!(server.close(&shell), 404);
+    server.terminal = session;
     // Its log looks as if it and a sub-agent work.
     let rows = server.sessions();
     let id = rows
@@ -749,9 +814,8 @@ async fn closes_a_session_with_all_it_started() {
         (&closed["status"], &closed["terminal"]["exited"]),
         (&json!("idle"), &json!(0))
     );
-    for id in [&shell, &kept] {
-        assert_eq!(row(id)["terminal"]["exited"], Value::Null);
-    }
+    assert_eq!(row(&shell)["terminal"]["exited"], 0);
+    assert_eq!(row(&kept)["terminal"]["exited"], Value::Null);
     server.terminal = kept;
     let mut socket = server.attach().await;
     send_line(&mut socket, "echo al^ive").await;
@@ -820,4 +884,281 @@ async fn dash_runs_the_program_itself_without_a_server() {
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(2));
+}
+
+const HOST: &str = "pc.tail1234.ts.net";
+const USER: &str = "me@example.com";
+const REMOTE: [(&str, &str); 2] = [
+    ("AGENT_DASHBOARD_REMOTE_HOST", HOST),
+    ("AGENT_DASHBOARD_REMOTE_USER", USER),
+];
+
+/// Runs the program again, as the user does on this computer.
+fn on_pc(server: &Server, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-dashboard-rs"))
+        .args(args)
+        .env("PORT", server.port.to_string())
+        .env("LOCALAPPDATA", &server.home)
+        .env("HOME", &server.home)
+        .envs(REMOTE)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The path of a new link for a remote device.
+fn remote_link(server: &Server) -> String {
+    let link = on_pc(server, &["--remote-link"]);
+    let path = link.trim().strip_prefix(&format!("https://{HOST}"));
+    path.unwrap().to_string()
+}
+
+/// The headers that `tailscale serve` sends. It passes on the Host of the client.
+fn served(host: &str, user: Option<&str>, cookie: &str) -> Vec<(&'static str, String)> {
+    let mut headers = vec![
+        ("host", host.to_string()),
+        ("cookie", cookie.to_string()),
+        ("x-forwarded-host", host.to_string()),
+        ("x-forwarded-proto", "https".into()),
+        ("x-forwarded-for", "100.64.0.2".into()),
+    ];
+    headers.extend(user.map(|user| ("tailscale-user-login", user.to_string())));
+    headers
+}
+
+/// Sends the head of a request and, unless it is None, the body.
+fn send_http(
+    port: u16,
+    request: &str,
+    headers: &[(&str, String)],
+    body: Option<&str>,
+) -> TcpStream {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut head = format!("{request} HTTP/1.1\r\nconnection: close\r\n");
+    for (name, value) in headers {
+        head += &format!("{name}: {value}\r\n");
+    }
+    socket.write_all((head + "\r\n").as_bytes()).unwrap();
+    socket.write_all(body.unwrap_or("").as_bytes()).unwrap();
+    socket
+}
+
+fn answer_of(mut socket: TcpStream) -> (u16, String) {
+    let mut answer = String::new();
+    socket.read_to_string(&mut answer).unwrap();
+    (answer[9..12].parse().unwrap(), answer)
+}
+
+fn remote_get(server: &Server, path: &str, headers: &[(&str, String)]) -> (u16, String) {
+    let request = format!("GET {path}");
+    answer_of(send_http(server.port, &request, headers, Some("")))
+}
+
+/// Logs a device in and gives its cookie.
+fn remote_login(server: &Server) -> String {
+    let link = remote_link(server);
+    let (status, answer) = remote_get(server, &link, &served(HOST, Some(USER), ""));
+    assert_eq!(status, 302, "{answer}");
+    let (_, cookie) = answer.split_once("set-cookie: ").unwrap();
+    let (cookie, rules) = cookie.lines().next().unwrap().split_once("; ").unwrap();
+    assert!(
+        rules.starts_with("Secure; HttpOnly; SameSite=Strict; Path=/;"),
+        "{rules}"
+    );
+    cookie.to_string()
+}
+
+/// The headers of a POST by the page, for a body of this length.
+fn remote_post(
+    server: &Server,
+    cookie: &str,
+    origin: &str,
+    len: usize,
+) -> Vec<(&'static str, String)> {
+    let mut headers = served(HOST, Some(USER), cookie);
+    headers.extend([
+        ("origin", origin.to_string()),
+        ("x-open-token", server.token.clone()),
+        ("content-type", "application/json".into()),
+        ("content-length", len.to_string()),
+    ]);
+    headers
+}
+
+async fn remote_socket(server: &Server, cookie: &str, origin: &str) -> Result<Socket, Error> {
+    let address = format!(
+        "ws://127.0.0.1:{}/ws?terminal={}",
+        server.port, server.terminal
+    );
+    let mut request = address.into_client_request()?;
+    let mut headers = served(HOST, Some(USER), cookie);
+    headers.push(("origin", origin.into()));
+    headers.push((
+        "sec-websocket-protocol",
+        format!("terminal, {}", server.token),
+    ));
+    for (name, value) in headers {
+        request.headers_mut().insert(name, value.parse().unwrap());
+    }
+    connect_async(request).await.map(|(socket, _)| socket)
+}
+
+fn start_remote() -> Server {
+    let program = Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs"));
+    let mut server = Server::start_with(program, None, &REMOTE);
+    server.terminal = server.open().unwrap();
+    server
+}
+
+#[test]
+fn refuses_remote_requests_of_others() {
+    let server = start_remote();
+    let (port, own) = (server.port, format!("127.0.0.1:{}", server.port));
+    let device = remote_login(&server);
+    let status = |path: &str, host: &str, user: Option<&str>, cookie: &str| {
+        remote_get(&server, path, &served(host, user, cookie)).0
+    };
+    assert_eq!(status("/", HOST, Some(USER), &device), 200);
+
+    // Also with a right login: a wrong name, a name of this computer, another user, and no user.
+    for cookie in [&device, &server.cookie] {
+        for host in ["other.tail1234.ts.net", "evil.example", &own, "localhost"] {
+            assert_eq!(status("/", host, Some(USER), cookie), 403, "{host}");
+        }
+        for user in [None, Some(""), Some("you@example.com")] {
+            assert_eq!(status("/", HOST, user, cookie), 403, "{user:?}");
+            assert_eq!(status("/", &own, user, cookie), 403, "{user:?}");
+        }
+    }
+    // Each header of a proxy alone makes a request remote.
+    for name in ["x-forwarded-for", "forwarded", "tailscale-funnel-request"] {
+        let headers = [
+            ("host", own.clone()),
+            ("cookie", server.cookie.clone()),
+            (name, "x".into()),
+        ];
+        assert_eq!(remote_get(&server, "/", &headers).0, 403, "{name}");
+    }
+    // The name of the tailnet does not work without serve.
+    let headers = [("host", HOST.to_string()), ("cookie", device.clone())];
+    assert_eq!(remote_get(&server, "/", &headers).0, 403);
+
+    // The logins do not work in place of each other.
+    assert_eq!(status("/", HOST, Some(USER), &server.cookie), 401);
+    assert_eq!(status("/api/runs", HOST, Some(USER), &server.cookie), 401);
+    assert!(get(port, "/", &device).starts_with("HTTP/1.1 401 "));
+    let forged = format!("{}{}", &device[..device.len() - 64], "0".repeat(64));
+    assert_eq!(status("/", HOST, Some(USER), &forged), 401);
+
+    // Nor do the links, which work once and only for the right user.
+    let link = on_pc(&server, &["--link"]);
+    let local = link.trim().strip_prefix(&format!("http://{own}")).unwrap();
+    assert_eq!(status(local, HOST, Some(USER), ""), 401);
+    let link = remote_link(&server);
+    assert!(get(port, &link, "").starts_with("HTTP/1.1 401 "));
+    assert_eq!(status(&link, HOST, Some("you@example.com"), ""), 403);
+    assert_eq!(status(&link, HOST, Some(USER), ""), 302);
+    assert_eq!(status(&link, HOST, Some(USER), ""), 401);
+
+    // dash and the hook of claude are only for this computer. A 401 would mean that their own check was asked.
+    for request in ["GET /ws/dash", "POST /hook/permission"] {
+        let headers = served(HOST, Some(USER), &device);
+        let refused = answer_of(send_http(port, request, &headers, Some("")));
+        assert_eq!(refused.0, 403, "{request}");
+    }
+}
+
+#[tokio::test]
+async fn a_remote_device_works_until_it_is_revoked() {
+    let server = start_remote();
+    let (port, page) = (server.port, format!("https://{HOST}"));
+    let (phone, tablet) = (remote_login(&server), remote_login(&server));
+    let fetch =
+        |path: &str, cookie: &str| remote_get(&server, path, &served(HOST, Some(USER), cookie));
+    assert!(fetch("/", &phone).1.contains(&server.token));
+    for path in ["/api/runs", "/api/skills"] {
+        assert_eq!(fetch(path, &phone).0, 200, "{path}");
+        let mut headers = served(HOST, Some(USER), &phone);
+        headers.push(("origin", format!("http://{HOST}")));
+        assert_eq!(remote_get(&server, path, &headers).0, 403, "{path}");
+    }
+
+    let body = json!({ "tool": "shell", "terminal": server.terminal }).to_string();
+    let post = |origin: &str| {
+        let headers = remote_post(&server, &phone, origin, body.len());
+        // Refused before the body is read, so that is only sent if it is wanted.
+        let sent = (origin == page).then_some(&*body);
+        answer_of(send_http(port, "POST /api/open-session", &headers, sent)).0
+    };
+    let own = format!("http://127.0.0.1:{port}");
+    for origin in [&own, &format!("http://{HOST}"), "https://evil.ts.net"] {
+        assert_eq!(post(origin), 403, "{origin}");
+        let refused = remote_socket(&server, &phone, origin).await;
+        assert_eq!(status(refused), 403, "{origin}");
+    }
+    assert_eq!(post(&page), 200);
+    // The page of this computer must not say that it is the remote one.
+    let refused = server.connect(&server.token, Some(&page)).await;
+    assert_eq!(status(refused), 403);
+
+    let mut socket = remote_socket(&server, &phone, &page).await.unwrap();
+    let mut kept = remote_socket(&server, &tablet, &page).await.unwrap();
+    send_line(&mut socket, "echo hello").await;
+    read_until(&mut socket, "hello").await;
+    // Admitted before the device is revoked, but its body is not there yet.
+    let headers = remote_post(&server, &phone, &page, body.len());
+    let late = send_http(port, "POST /api/open-session", &headers, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let id = |cookie: &str| cookie.split(['=', '.']).nth(1).unwrap().to_string();
+    let listed = on_pc(&server, &["--remote-devices"]);
+    assert!(
+        listed.contains(&id(&phone)) && listed.contains(&id(&tablet)),
+        "{listed}"
+    );
+    let terminals = || {
+        get(port, "/api/runs", &server.cookie)
+            .matches("\"terminal\":{")
+            .count()
+    };
+    let before = terminals();
+    on_pc(&server, &["--remote-revoke", &id(&phone)]);
+
+    let cut = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+    assert!(cut.await.is_ok(), "the terminal is still open");
+    assert_eq!(answer_of(late).0, 401);
+    assert_eq!(terminals(), before);
+    assert_eq!(fetch("/", &phone).0, 401);
+    assert_eq!(fetch("/api/runs", &phone).0, 401);
+    assert_eq!(status(remote_socket(&server, &phone, &page).await), 401);
+    let listed = on_pc(&server, &["--remote-devices"]);
+    assert!(!listed.contains(&id(&phone)), "{listed}");
+
+    // The others stay.
+    send_line(&mut kept, "echo still").await;
+    read_until(&mut kept, "still").await;
+    assert_eq!(fetch("/", &tablet).0, 200);
+    assert!(get(port, "/", &server.cookie).starts_with("HTTP/1.1 200 "));
+}
+
+#[test]
+fn remote_access_is_off_unless_both_settings_are_right() {
+    let program = Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs"));
+    let [host, user] = REMOTE;
+    for env in [
+        vec![],
+        vec![host],
+        vec![user],
+        vec![(host.0, "pc.example.com"), user],
+        vec![(host.0, ".ts.net"), user],
+    ] {
+        let server = Server::start_with(program, None, &env);
+        let link = remote_link(&server);
+        let refused = remote_get(&server, &link, &served(HOST, Some(USER), ""));
+        assert_eq!(refused.0, 403, "{env:?}");
+        assert!(get(server.port, "/", &server.cookie).starts_with("HTTP/1.1 200 "));
+    }
 }

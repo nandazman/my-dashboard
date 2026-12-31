@@ -1,6 +1,7 @@
 //! Usage: agent-dashboard-rs
 //! Serves the dashboard (port: env PORT, default 4890) and owns the terminals that it starts.
 //! `agent-dashboard-rs --link` prints a new login link for the server that already runs on that port.
+//! `--remote-link`, `--remote-devices` and `--remote-revoke ID` are for devices that come in through `tailscale serve`.
 //! `dash` (src/bin/dash.rs) is the other program: claude or opencode in your own terminal, owned by the server.
 
 mod asks;
@@ -16,12 +17,14 @@ mod history;
 #[cfg(windows)]
 mod job;
 mod js;
+mod layout;
 mod live;
 mod meter;
 mod models;
 mod open_session;
 mod opencode;
 mod opencode_events;
+mod pick;
 mod refs;
 mod runs;
 mod session;
@@ -35,7 +38,7 @@ use std::{
     time::Duration,
 };
 
-use auth::Access;
+use auth::{Access, Device, Remote};
 use axum::{Router, middleware};
 use hyper::server::conn::http1;
 use hyper_util::{
@@ -63,7 +66,29 @@ fn main() -> Result<(), Error> {
             println!("{}", Access::load(port()?)?.link()?);
             Ok(())
         }
-        _ => Err("usage: agent-dashboard-rs [--link]".into()),
+        ["--remote-link"] => {
+            let remote = Remote::from_env()?.ok_or("Remote access is off, see README.md.")?;
+            println!("{}", Access::load(port()?)?.remote_link(&remote)?);
+            Ok(())
+        }
+        ["--remote-devices"] => {
+            for (device, made, about) in Device::all()? {
+                println!("{}  {}  {about}", device.id, js::iso(js::ms(made)));
+            }
+            Ok(())
+        }
+        ["--remote-revoke", id] => {
+            Device::revoke(id)?;
+            println!("Revoked. Its open connections end within a second.");
+            Ok(())
+        }
+        // The server starts itself like this, see pick.rs. Code 1 would mean Cancel.
+        #[cfg(windows)]
+        [pick::FLAG] => pick::show().inspect_err(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }),
+        _ => Err("usage: agent-dashboard-rs [--link | --remote-link | --remote-devices | --remote-revoke ID]".into()),
     }
 }
 
@@ -107,11 +132,19 @@ For a new link: agent-dashboard-rs --link",
         access.link()?
     );
 
+    let remote = Remote::from_env().unwrap_or_else(|e| {
+        let _ = writeln!(io::stderr(), "Remote access is off: {e}.");
+        None
+    });
     let router = web::router(token, terminals.clone())
         .merge(skills::router())
         .merge(terminals::router(terminals.clone()))
         .layer(middleware::from_fn_with_state(
-            Arc::new(web::Gate { port, access }),
+            Arc::new(web::Gate {
+                port,
+                access,
+                remote,
+            }),
             web::guard,
         ));
     tokio::select! {

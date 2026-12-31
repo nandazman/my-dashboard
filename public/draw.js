@@ -166,7 +166,7 @@ const RunsDraw = (() => {
     return list;
   }
 
-  // Set by the page: agent(id), mode(name), again(session id), session(id), stop(session id, agent id or null), close(session).
+  // Set by the page: agent(id), mode(name), again(session id), here(session), session(id), stop(session id, agent id or null), close(session).
   let go = {};
 
   const setPicked = (node, on) => { set(node, { 'aria-expanded': on }); };
@@ -252,18 +252,29 @@ const RunsDraw = (() => {
   }
   const makeStop = (session, agent, testId) => makeConfirm(['Stop', 'Confirm stop', 'Stopping…'], testId, () => go.stop(session, agent));
 
+  // A shell in the folder of the session.
+  function makeHere(testId) {
+    const b = el('button', 'btn quiet', 'Terminal here');
+    b.type = 'button';
+    b.title = 'Open a shell in this folder (T)';
+    b.dataset.testId = testId;
+    b.update = (s) => { b.hidden = !s.cwd; b.onclick = () => go.here(s); };
+    return b;
+  }
+
   // For a program running in a terminal of the server.
-  function makeClose(testId) {
+  function makeClose(testId, shell = false) {
     let now = null;
-    const box = makeConfirm(['Close session', 'Confirm close', 'Closing…'], testId, () => go.close(now)), update = box.update;
+    const text = shell ? 'Close shell' : 'Close session';
+    const box = makeConfirm([text, 'Confirm close', 'Closing…'], testId, () => go.close(now)), update = box.update;
     box.classList.add('shut');
     box.firstChild.className = 'btn quiet';
     box.update = (s) => {
       now = s;
       const t = s.terminal, name = toolName(s);
-      update(runsHere(s) && t.tool !== 'shell', 'Close session', t && [
-        `Ends ${name} and what it started.`,
-        t.only ? 'Nothing is recorded yet, so it cannot be resumed.' : 'The history stays, so you can resume it.',
+      update(runsHere(s), text, t && [
+        `Ends ${shell ? 'the shell' : name} and what it started.`,
+        shell ? 'Its output is gone after 10 minutes.' : t.only ? 'Nothing is recorded yet, so it cannot be resumed.' : 'The history stays, so you can resume it.',
         t.dash && document.documentElement.dataset.os === 'windows' && 'Its terminal tab closes too, with everything that runs in that tab.',
       ].filter(Boolean).join(' '));
     };
@@ -472,7 +483,7 @@ const RunsDraw = (() => {
     terminal.type = 'button';
     terminal.dataset.testId = `session-open-terminal-${id}`;
     terminal.onclick = () => go.mode('terminal');
-    acts.append(copy, makeResume(`runs-resume-${id}`, s.source === 'codex'), again, terminal, makeStop(s.id, null, `session-stop-${id}`), makeClose(`session-close-${id}`));
+    acts.append(copy, makeResume(`runs-resume-${id}`, s.source === 'codex'), again, makeHere(`session-terminal-here-${id}`), terminal, makeStop(s.id, null, `session-stop-${id}`), makeClose(`session-close-${id}`));
     tools.append(toggle, acts);
     const from = el('p'), link = el('button', 'link');
     link.type = 'button';
@@ -544,12 +555,13 @@ const RunsDraw = (() => {
     if (shape === 'timeline') drawTimeline(view.firstChild, s, picked, now);
     if (shape === 'canvas') node.canvas.draw(sessionGraph(s, picked, now));
     if (shape === 'references') node.refs.update(s);
-    const [copy, resume, again, terminal, stop, close] = tools.lastChild.children;
+    const [copy, resume, again, here, terminal, stop, close] = tools.lastChild.children;
     resume.update(s);
     terminal.hidden = !s.terminal;
     stop.update(runsHere(s) && !!s.mainWorking && !s.waiting, 'Stop the main chat');
     close.update(s);
     again.hidden = !s.cwd;
+    here.update(s);
     copy.hidden = !s.resume;
     // Set on each draw: the folder can disappear while the row is open.
     copy.onclick = () => copyText(s.resume);
@@ -661,5 +673,5 @@ const RunsDraw = (() => {
     if (isOpen(a) || a.status !== viewing.status) return details(a);
   }
 
-  return { MODES, panel, order, makeInside, updateInside, showAgent, makeClose, makeId, toolName, openedOf, setup: (handlers) => { go = handlers; } };
+  return { MODES, panel, order, makeInside, updateInside, showAgent, makeHere, makeClose, makeConfirm, makeId, toolName, openedOf, setup: (handlers) => { go = handlers; } };
 })();

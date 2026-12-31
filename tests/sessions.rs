@@ -262,6 +262,7 @@ fn opens_a_session_only_for_its_own_page_and_known_sessions() {
         "/nav.js",
         "/draw.js",
         "/md.js",
+        "/panes.js",
         "/term.js",
         "/vendor/xterm.js",
         "/vendor/xterm.css",
@@ -384,6 +385,7 @@ fn gives_nothing_to_a_client_that_is_not_logged_in() {
         "/api/session?id=here",
         "/api/file?session=s&agent=a&file=0",
         "/api/open-session",
+        "/api/pick-folder",
         &server.link,
     ] {
         for cookie in &cookies {
@@ -1202,6 +1204,45 @@ fn hides_sessions_for_every_client_and_after_a_restart() {
 }
 
 #[test]
+fn keeps_the_layout_of_the_panes_behind_the_guards() {
+    let home = Home::new();
+    home.log("s1.jsonl", &[typed(home.path())]);
+    let url = "/api/layout";
+    let layout = |rev: u64| json!({ "rev": rev, "tabs": [] }).to_string();
+    {
+        let server = Server::start(&home, &[]);
+        let token = server.token();
+        assert_eq!(server.send("GET", url, &[], "").status, 405);
+        for (status, header) in [
+            (401, ("cookie", "")),
+            (403, ("x-open-token", "")),
+            (403, ("origin", "http://evil.example")),
+            (415, ("content-type", "text/plain")),
+        ] {
+            let reply = server.post(&token, url, &[header], &layout(0));
+            assert_eq!(reply.status, status, "{header:?}");
+        }
+        for bad in [
+            "null",
+            "{}",
+            r#"{"rev":-1,"tabs":[]}"#,
+            r#"{"rev":0,"tabs":[{"id":"t","name":"","root":{"id":"p"}}]}"#,
+            r#"{"rev":0,"tabs":[{"id":"t","name":"t","root":{"id":"C:\\x"}}]}"#,
+        ] {
+            assert_eq!(server.post(&token, url, &[], bad).status, 400, "{bad}");
+        }
+        let long = format!("{}{}", layout(0), " ".repeat(65 * 1024));
+        assert_eq!(server.post(&token, url, &[], &long).status, 413);
+        assert_eq!(server.json("/api/runs")["layout"]["rev"], 0);
+        assert_eq!(server.post(&token, url, &[], &layout(0)).status, 200);
+        // A window that has not read this change yet.
+        assert_eq!(server.post(&token, url, &[], &layout(0)).status, 409);
+    }
+    let server = Server::start(&home, &[]);
+    assert_eq!(server.json("/api/runs")["layout"]["rev"], 1);
+}
+
+#[test]
 fn passes_the_prompt_to_the_command_as_one_argument() {
     let home = Home::new();
     home.log("here.jsonl", &[typed(home.path())]);
@@ -1250,6 +1291,168 @@ fn passes_the_prompt_to_the_command_as_one_argument() {
     assert!(args[0] == "--server" && url.starts_with("http://127.0.0.1:"));
     assert_eq!(args[2], format!("--prompt={nasty}"));
     assert_eq!(start("shell", "")["args"], json!([]));
+}
+
+#[test]
+fn terminal_here_starts_a_shell_in_the_folder_that_the_server_knows() {
+    let home = Home::new();
+    for name in ["one", "two"] {
+        fs::create_dir_all(home.0.join(name)).unwrap();
+    }
+    let (one, two) = (home.0.join("one"), home.0.join("two"));
+    let (one, two) = (one.to_str().unwrap(), two.to_str().unwrap());
+    home.log("s1.jsonl", &[typed(one)]);
+    home.log("s2.jsonl", &[typed(two)]);
+    let (echo, out) = (home.put("echo.js", ECHO), home.0.join("out.json"));
+    let command = json!([node(), echo, out]).to_string();
+    let server = Server::start(&home, &[("OPEN_SESSION_CMD", &command)]);
+    let (token, url) = (server.token(), "/api/open-session");
+    let start = |body: Value| {
+        let _ = fs::remove_file(&out);
+        let reply = server.post(&token, url, &[], &body.to_string());
+        assert_eq!(reply.status, 200, "{}", reply.text);
+        let terminal = serde_json::from_str::<Value>(&reply.text).unwrap()["terminal"].take();
+        (terminal, wait_for(&out).unwrap())
+    };
+    let (source, _) = start(json!({ "prompt": "hi", "session": "s1" }));
+    // The other paths and the command line in the request change nothing.
+    let (shell, ran) = start(json!({
+        "tool": "shell", "terminal": source, "session": "s2", "folder": two, "cwd": two,
+        "args": ["x"], "command": "calc.exe", "prompt": "x",
+    }));
+    assert_eq!((&ran["cwd"], &ran["args"]), (&json!(one), &json!([])));
+    // Also beside a shell, which has no recorded session.
+    let (_, ran) = start(json!({ "tool": "shell", "terminal": shell }));
+    assert_eq!(ran["cwd"], one);
+    let (_, ran) = start(json!({ "tool": "shell", "session": "s2", "cwd": one }));
+    assert_eq!((&ran["cwd"], &ran["args"]), (&json!(two), &json!([])));
+
+    let _ = fs::remove_file(&out);
+    let good = json!({ "tool": "shell", "terminal": source }).to_string();
+    assert_eq!(server.send("GET", url, &[], "").status, 405);
+    for (status, header) in [
+        (401, ("cookie", "")),
+        (403, ("x-open-token", "")),
+        (403, ("origin", "http://evil.example")),
+        (415, ("content-type", "text/plain")),
+    ] {
+        let reply = server.post(&token, url, &[header], &good);
+        assert_eq!(reply.status, status, "{header:?}");
+    }
+    for bad in [
+        json!({ "tool": "shell", "terminal": "nope", "session": "s1" }),
+        json!({ "tool": "shell", "terminal": one }),
+        json!({ "tool": "shell", "terminal": "" }),
+        json!({ "tool": "shell", "session": "nope" }),
+        json!({ "tool": "shell", "session": one }),
+        json!({ "tool": "shell", "cwd": one }),
+        // Only a shell starts beside a terminal.
+        json!({ "tool": "claude", "prompt": "hi", "terminal": source }),
+    ] {
+        let reply = server.post(&token, url, &[], &bad.to_string());
+        assert_eq!(reply.status, 404, "{bad}");
+    }
+    sleep(Duration::from_millis(500));
+    assert!(!out.exists(), "nothing started");
+}
+
+#[test]
+fn starts_in_a_new_folder_only_after_it_was_picked() {
+    let home = Home::new();
+    // No session is known, so the list of the page is empty.
+    let new = home.0.join("new, é & 漢");
+    fs::create_dir_all(&new).unwrap();
+    let new = new.to_str().unwrap();
+    // Stands for the folder window: prints what is in answer.txt, but not while the file "open" exists.
+    let window = "const fs = require('fs'), dir = process.argv[2]; fs.writeFileSync(dir + '/asked', ''); (function wait() { if (fs.existsSync(dir + '/open')) return setTimeout(wait, 50); const [code, text] = JSON.parse(fs.readFileSync(dir + '/answer.txt')); if (code > 1) console.error(text); else process.stdout.write(text); process.exitCode = code; })()";
+    let window = json!([node(), home.put("window.js", window), home.path()]).to_string();
+    let (echo, out) = (home.put("echo.js", ECHO), home.0.join("out.json"));
+    let command = json!([node(), echo, out]).to_string();
+    let server = Server::start(
+        &home,
+        &[("PICK_FOLDER_CMD", &window), ("OPEN_SESSION_CMD", &command)],
+    );
+    let token = server.token();
+    let (url, asked) = ("/api/pick-folder", home.0.join("asked"));
+
+    assert_eq!(server.send("GET", url, &[], "").status, 405);
+    for (status, header) in [
+        (401, ("cookie", "")),
+        (403, ("x-open-token", "")),
+        (403, ("origin", "http://evil.example")),
+        (403, ("host", "evil.example")),
+        (415, ("content-type", "text/plain")),
+    ] {
+        let reply = server.post(&token, url, &[header], "{}");
+        assert_eq!(reply.status, status, "{header:?}");
+    }
+    assert!(!asked.exists(), "no window without the checks");
+
+    let pick = |code: u8, text: &str| {
+        home.put("answer.txt", json!([code, text]).to_string());
+        // A path in the request changes nothing.
+        let body = json!({ "folder": home.path() }).to_string();
+        let reply = server.post(&token, url, &[], &body);
+        (
+            reply.status,
+            serde_json::from_str::<Value>(&reply.text).unwrap(),
+        )
+    };
+    let start = |dir: &str| {
+        let body = json!({ "prompt": "hi", "folder": dir }).to_string();
+        server.post(&token, "/api/open-session", &[], &body).status
+    };
+    assert_eq!(start(new), 404, "not picked yet");
+    assert_eq!(pick(0, ""), (200, json!({ "folder": null })));
+    assert_eq!(pick(1, ""), (200, json!({ "folder": null })));
+    let (status, failed) = pick(2, "it broke");
+    assert_eq!(status, 500);
+    assert!(failed["message"].as_str().unwrap().contains("it broke"));
+    let file = home.put("file.txt", "x");
+    let parent = home.0.parent().unwrap().to_str().unwrap();
+    for refused in [
+        home.path(), // the user profile of this server
+        parent,
+        "C:\\",
+        &file,
+        r"\\server.invalid\share",
+        "relative",
+    ] {
+        let (status, body) = pick(0, refused);
+        assert_eq!(status, 409, "{refused} {body}");
+        assert_eq!(start(refused), 404, "{refused}");
+    }
+    assert_eq!(start(new), 404, "still not picked");
+    assert!(!out.exists());
+
+    // One window at a time, and the other requests go on.
+    home.put("open", "");
+    fs::remove_file(&asked).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| pick(0, new));
+        for _ in 0..100 {
+            if asked.exists() {
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        assert!(asked.exists());
+        assert_eq!(server.post(&token, url, &[], "{}").status, 409);
+        assert_eq!(server.get("/api/runs").status, 200);
+        fs::remove_file(home.0.join("open")).unwrap();
+        assert_eq!(first.join().unwrap(), (200, json!({ "folder": new })));
+    });
+
+    assert_eq!(start(&format!("{new}\\..")), 404, "only what was picked");
+    assert_eq!(start(new), 200);
+    assert_eq!(wait_for(&out).unwrap()["cwd"], new);
+
+    let soon = home.0.join("soon");
+    fs::create_dir_all(&soon).unwrap();
+    let soon = soon.to_str().unwrap();
+    assert_eq!(pick(0, soon).0, 200);
+    fs::remove_dir(soon).unwrap();
+    assert_eq!(start(soon), 409, "gone by now");
 }
 
 #[test]
