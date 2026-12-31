@@ -10,7 +10,7 @@ It has three parts. The table shows the Windows executable paths.
 | Server | `target\release\agent-dashboard-rs.exe` | Reads the session logs and runs the terminals. The app starts it for you |
 | `dash` | `target\release\dash.exe` | Starts Claude, Codex or opencode in your own terminal, but connected to the dashboard |
 
-The server listens on `127.0.0.1`, so only this PC can open it, not a phone or another computer. There is no ready-made download yet: you build it once, as below.
+The server listens on `127.0.0.1`, so only this PC can open it. Your phone can get in through Tailscale after you [set that up](#from-your-phone-with-tailscale). There is no ready-made download yet: you build it once, as below.
 
 ## Requirements
 
@@ -26,6 +26,22 @@ To start agent sessions, install **at least one** of these command-line tools, p
 | opencode | Requires 2.x. We recommend 2.6.7 (tested) or newer within 2.x. The dashboard can still display version 1 history. | `opencode --version` |
 | Claude Code | Tested with 2.1.358 | `claude --version` |
 | Codex CLI | Tested with 0.180.0. Linux requires support for `--no-daemon`. | `codex --version` |
+
+**Tailscale** is optional. You need it only to use the dashboard [from your phone](#from-your-phone-with-tailscale). Install it on the PC and sign in.
+
+Windows, then sign in from the Tailscale icon near the clock:
+
+```powershell
+winget install --id Tailscale.Tailscale
+```
+
+Arch or CachyOS:
+
+```sh
+sudo pacman -S tailscale
+sudo systemctl enable --now tailscaled
+sudo tailscale up
+```
 
 ## Linux setup
 
@@ -232,6 +248,100 @@ To get a hidden cat back, right-click the tray icon and choose "Show sprite". Mo
 
 A link works once, for 10 minutes. After that the browser stays logged in. Do not share the link: whoever has it can use your sessions on this PC.
 
+## From your phone, with Tailscale
+
+This is off until you set it up. A device that is logged in can start terminals, so it can do everything that you can do on this PC. Three things must be right: the device is in your tailnet under your own Tailscale login, it uses the name of this PC, and it was logged in with a link that you made on this PC. The server still listens on `127.0.0.1` only.
+
+Steps 2 to 6 and the commands after them are for Windows. On Linux, use [the commands below](#tailscale-on-linux) in their place.
+
+1. Install Tailscale on this PC (see [Requirements](#requirements)) and the [app](https://tailscale.com/download) on the phone, with the same login. In the [admin console](https://login.tailscale.com/admin/dns), turn on MagicDNS and HTTPS certificates. The certificate makes the name of this PC visible in a public log.
+2. Get the name of this PC and your login. The name ends in `.ts.net`. The login is on the line `Name` below `User`.
+
+   ```powershell
+   tailscale status --json | ConvertFrom-Json | ForEach-Object { $_.Self.DNSName }
+   tailscale whois (tailscale ip -4)
+   ```
+
+3. Save both, with your own values:
+
+   ```powershell
+   setx AGENT_DASHBOARD_REMOTE_HOST my-pc.tail1234.ts.net
+   setx AGENT_DASHBOARD_REMOTE_USER me@example.com
+   ```
+
+4. Quit the app, stop the server (this ends its sessions, see [Stop](#stop)), and start the app from a new PowerShell, so that both see the settings.
+5. Let Tailscale pass requests on to the server. This stays on after a restart of the PC.
+
+   ```powershell
+   tailscale serve --bg 4890
+   ```
+
+6. Make a login link and open it on the phone. It works once, for 10 minutes. Send it only to yourself.
+
+   ```powershell
+   & "$HOME\my-dashboard\target\release\agent-dashboard-rs.exe" --remote-link
+   ```
+
+Never use `tailscale funnel`, which opens the server to the internet, or `tailscale serve --tcp`, which does not tell the server who sends a request.
+
+List the devices that are logged in, and revoke one by the ID at the start of its line. The server does not need a restart, and the open terminals of that device close within a second. Sessions that it started keep running.
+
+```powershell
+& "$HOME\my-dashboard\target\release\agent-dashboard-rs.exe" --remote-devices
+& "$HOME\my-dashboard\target\release\agent-dashboard-rs.exe" --remote-revoke ID
+```
+
+If you lose a phone, revoke it and also remove it in the Tailscale admin console. If somebody else used it while it was logged in, revoking is not enough: treat this PC as if they had sat at it.
+
+To turn all of this off, run these lines, then restart the app and the server as in step 4.
+
+```powershell
+tailscale serve --https=443 off
+[Environment]::SetEnvironmentVariable("AGENT_DASHBOARD_REMOTE_HOST", $null, "User")
+[Environment]::SetEnvironmentVariable("AGENT_DASHBOARD_REMOTE_USER", $null, "User")
+```
+
+### Tailscale on Linux
+
+Get the name of this PC (the first `DNSName`, without the dot at the end) and your login:
+
+```sh
+tailscale status --json | grep -m1 DNSName
+tailscale whois $(tailscale ip -4)
+```
+
+Save both, with your own values. In fish, the default shell of CachyOS:
+
+```fish
+set -Ux AGENT_DASHBOARD_REMOTE_HOST my-pc.tail1234.ts.net
+set -Ux AGENT_DASHBOARD_REMOTE_USER me@example.com
+```
+
+In bash, add these lines to `~/.bashrc`, then open a new terminal:
+
+```sh
+export AGENT_DASHBOARD_REMOTE_HOST=my-pc.tail1234.ts.net
+export AGENT_DASHBOARD_REMOTE_USER=me@example.com
+```
+
+Stop a server that already runs (this ends its sessions), then start it from the repository root and let Tailscale pass requests on to it:
+
+```sh
+./run-linux.sh
+# in a second terminal:
+sudo tailscale serve --bg 4890
+./target/debug/agent-dashboard-rs --remote-link
+```
+
+`--remote-link` needs the two settings too. To list and revoke devices:
+
+```sh
+./target/debug/agent-dashboard-rs --remote-devices
+./target/debug/agent-dashboard-rs --remote-revoke ID
+```
+
+The logins of the devices are files in `~/.local/state/agent-dashboard/remote-devices`. To turn all of this off, run `sudo tailscale serve --https=443 off`, remove the two settings (fish: `set -e` with each name) and restart the server.
+
 ## Stop
 
 Right-click the tray icon and choose "Quit". The server and its sessions keep running, and the next start of the app finds them again.
@@ -304,7 +414,7 @@ Before you use `dash` or `--link` in a terminal, run `$env:PORT = 4891` in it.
 
 - It reads the logs of Claude Code in `%USERPROFILE%\.claude` and the database of opencode in `%USERPROFILE%\.local\share\opencode`. These hold your prompts, answers and file paths.
 - In the database of opencode it changes one thing: it removes the marks for unfinished work of the sessions that it runs, see [Sessions in the app](#sessions-in-the-app).
-- It keeps the login secret in `%LOCALAPPDATA%\agent-dashboard`, which only your Windows user can read. The app keeps its settings and browser data in `%LOCALAPPDATA%\local.agent-dashboard.desktop`.
+- It keeps the login secret in `%LOCALAPPDATA%\agent-dashboard`, which only your Windows user can read, and one file for each phone login in its folder `remote-devices`. On Linux that folder is `~/.local/state/agent-dashboard`. The app keeps its settings and browser data in `%LOCALAPPDATA%\local.agent-dashboard.desktop`.
 - A browser needs a login link, also on this PC.
 
 ## License
@@ -318,6 +428,7 @@ MIT, see [LICENSE](LICENSE). xterm.js in `static/vendor` and Microsoft's ConPTY 
     cargo build --release                       # target/release: agent-dashboard-rs.exe and dash.exe
     target/release/agent-dashboard-rs           # the server alone: http://127.0.0.1:4890, another port with PORT
     target/release/agent-dashboard-rs --link    # a new login link
+    target/release/agent-dashboard-rs --remote-link    # one for a phone, see "From your phone, with Tailscale"
     cargo test
 
 The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConsole.exe` (from [vendor/conpty](vendor/conpty/README.md)) beside it: the build puts them there. Without exactly those files no terminal starts. `restart.ps1` ends the app, the server and all sessions, builds both release builds, and starts the app in `app/target/release` again. The desktop app has its own commands in [app/README.md](app/README.md). The idea of a UI without a browser is on hold: [docs/native-ui.md](docs/native-ui.md).
@@ -326,6 +437,12 @@ The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConso
 
 - "New session" starts Claude, Codex, opencode or a shell (`$SHELL` on Linux, PowerShell on Windows). The page names one of these four, and a recorded session, whose folder is used, or a folder that you picked in the folder window ("Open folder…") since the server started. The server opens that window itself and refuses every other path. The page cannot send a command line.
 - "Terminal here", or `T` outside the terminal, opens a shell in the folder of the open session. The page sends only the id of that terminal or session. The shell starts in the folder where the terminal was started, not where a `cd` in it went.
+- Each terminal you open gets a tab, named after its folder, in the strip above it. Double-click a tab, or press F2 on it, to rename it. "+" opens a shell in the folder of the open session or an empty tab. To group terminals, split a tab or open an empty one, then choose "A session that runs now…": the terminal moves there from its old tab. The mark of a tab is that of its most urgent session: waiting, working, idle or ended. "All sessions" shows the list, with the tabs still above it.
+- Closing a tab leaves Claude, Codex and opencode running, under "Active now". Its shells end, after a confirm click.
+- `Alt+Shift++` splits the terminal to the right and `Alt+Shift+-` below, as in Windows Terminal, or use the buttons in its header. The new pane asks what it should show: a shell in the same folder (Enter), a new session, or a session that runs already. `Alt` with an arrow key goes to the next pane; without a pane on that side the key goes to the program. Drag the line between panes to resize them. A narrow window shows only the pane in use.
+- Closing the pane of Claude, Codex or opencode only takes it out of the split: the session goes on. Closing the pane of a shell ends the shell, after a confirm click. A terminal is in one pane only, and a tab goes with its last terminal.
+- `Ctrl+Shift+W` closes the pane in use, by the same rules, in the desktop app. In a normal browser window it closes that whole window: Chrome, Edge and Firefox keep the key for themselves, and a page cannot prevent it. Nothing is lost then, as the terminals and tabs are on the server.
+- The tabs and panes are in `%LOCALAPPDATA%\agent-dashboard\layout.json` (Linux: `~/.local/state/agent-dashboard/layout.json`), the same for every window. If two windows change them at once, both changes are kept if they still fit. A pane goes when its terminal is gone, so stopping the server leaves only tabs that were still empty.
 - At most 16 run at once. One that ended stays for 10 minutes. Stopping the server ends all of them.
 - A terminal has one size: that of the client that typed or changed its own size last. While `dash` shows it, it keeps the size of that terminal, and pages shrink their text to fit.
 - You type in the terminal itself. In a narrow window there is a reply box: Enter sends, Shift+Enter starts a new line. F6 leaves the terminal.
