@@ -8,6 +8,8 @@ const TermView = (() => {
   .strip { grid-area: 1 / 2; position: relative; z-index: 3; display: flex; align-items: end; gap: 2px; min-width: 0; padding: 0.45rem 0.75rem 0; background: var(--surface); border-bottom: 1px solid var(--line); }
   .strip > .btn { margin-bottom: 0.2rem; } .strip > .back { flex: none; margin-left: auto; }
   .strip .btn.icon { flex: none; width: 1.9rem; height: 1.9rem; }
+  /* Before the tabs are known, only their room. */
+  .strip.held { min-height: calc(2.75rem + 2px); } .strip.held > * { visibility: hidden; }
   .tabs { display: flex; gap: 2px; min-width: 0; margin-bottom: -1px; overflow-x: auto; scrollbar-width: none; }
   /* Positioned, so that the strip cuts off the hidden words in it too. */
   .tab { position: relative; display: flex; align-items: center; flex: none; max-width: 15rem; border: 1px solid transparent; border-radius: 7px 7px 0 0; color: var(--muted); }
@@ -128,7 +130,7 @@ const TermView = (() => {
   const KEYS = [['Enter', 'Enter', '\r'], ['Esc', 'Esc', '\x1b'], ['Tab', 'Tab', '\t'], ['←', 'Left arrow', 'D'], ['↑', 'Up arrow', 'A'], ['↓', 'Down arrow', 'B'], ['→', 'Right arrow', 'C'], ['Ctrl+C', 'Ctrl+C', '\x03']];
 
   /* ---------- The parts around the screens ---------- */
-  let go = {}; // back(), open(), empty(), details(), stop(), end(), focus(), here(), fresh(), say()
+  let go = {}; // back(), open(), empty(), details(), stop(), end(), focus(), here(), fresh(), say(), changed()
   const pane = el('section');
   pane.id = 'pane';
   pane.hidden = true;
@@ -270,6 +272,7 @@ const TermView = (() => {
     const all = Panes.tabs();
     // A terminal in no tab, as when another window took it out: it shows like a tab until the user leaves it.
     drawn = session && !tabId ? [...all, { id: '', name: about.where(session), root }] : all;
+    strip.classList.remove('held');
     strip.hidden = !drawn.length;
     back.hidden = pane.hidden;
     Dash.sync(tabList, drawn, (tab) => tab.id, makeTab, (li, tab) => {
@@ -502,6 +505,8 @@ const TermView = (() => {
           });
         }
         if (what === 'exit') { ended = a; drawState(); }
+        // The pane is for the agent now, or for the shell again. Not only at the next poll, as the user types on.
+        if (what === 'agent' || (what === 'exit' && about.of(id)?.terminal.shell)) go.changed();
       };
       mine.onclose = () => {
         if (socket !== mine) return;
@@ -809,7 +814,7 @@ const TermView = (() => {
     }
 
     // A pane keeps its place in the page, as a move would take its focus and scroll position.
-    const panes = phone.matches ? [at] : all, wanted = new Set(panes.map(keyOf));
+    const panes = phone.matches ? [at] : all, wanted = new Set(panes.map(keyOf)), typing = area.contains(document.activeElement);
     for (const [key, one] of shown) if (!wanted.has(key)) { shown.delete(key); one.leave(); }
     panes.forEach((p, i) => {
       const key = keyOf(p);
@@ -850,6 +855,8 @@ const TermView = (() => {
     composer.hidden = !now && !many;
     put(to.lastChild, now && s ? `${about.title(s)} (${about.where(s)})` : 'no terminal');
     drawState();
+    // Its terminal gave its place to another one.
+    if (typing && !area.contains(document.activeElement)) focus();
   }
 
   function drawState() {

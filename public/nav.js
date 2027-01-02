@@ -89,6 +89,9 @@ kbd { font: inherit; font-weight: 600; color: var(--text); }
 .subs .slot { margin-top: 0.1rem; color: var(--wait-edge); } .subs .working .slot { color: var(--accent); }
 .subs .d { grid-column: 2; color: var(--muted); font-size: 0.86rem; } .subs :is(.permission, .answer) .d, .item:is(.permission, .answer) ~ .subs .d { color: var(--text); }
 .live .none { padding: 0.3rem 1rem; color: var(--muted); font-size: 0.93rem; }
+/* Grey bars until the sessions are read. */
+.ghosts i { display: block; height: 0.72rem; border-radius: 4px; background: var(--line); }
+.live .ghosts { padding: 0.8rem 1rem; } .live .ghosts i + i { margin-top: 1.3rem; }
 
 /* This computer, next to the heading of each page. */
 .host { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; max-width: 100%; padding: 0.2rem 0.7rem; border: 1px solid var(--line); border-radius: 99px; background: var(--surface); font-family: var(--mono); font-size: 0.86rem; overflow-wrap: anywhere; }
@@ -167,6 +170,11 @@ body:not(.split) .strip > .host { display: none; }
 #keys { position: fixed; inset: auto auto 3.8rem 0.8rem; margin: 0; width: 20rem; max-height: calc(100dvh - 4.6rem); overflow: auto; padding: 0.9rem 1.1rem; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--text); box-shadow: 0 8px 28px #0003; }
 #keys h2 { margin-bottom: 0.4rem; font-size: 1rem; font-weight: 600; }
 #keys dl { margin: 0; display: grid; grid-template-columns: 1fr auto; gap: 0.25rem; } #keys dt { color: var(--muted); } #keys dd { margin: 0; } #keys p { margin-top: 0.6rem; color: var(--muted); font-size: 0.93rem; }
+
+.halt { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.halt p { flex: 1 1 100%; }
+.halt p:empty { display: none; }
+.halt .risk { color: var(--danger); box-shadow: inset 0 0 0 1px var(--danger); }
 
 .toast { position: fixed; inset: auto auto 1.5rem 50%; margin: 0; border: 0; display: flex; align-items: center; gap: 1rem; min-height: 2.6rem; max-width: calc(100vw - 2rem); padding: 0.3rem 1rem; border-radius: 8px; background: var(--text); color: var(--bg); transform: translate(-50%, 0); transition: transform 240ms var(--ease-out), opacity 240ms var(--ease-out), visibility 240ms; }
 .toast:not(:popover-open) { display: none; }
@@ -277,10 +285,11 @@ body:not(.split) .strip > .host { display: none; }
   <header class="top">
     <div class="brand">Agent Dashboard</div>
     ${home ? `<button type="button" ${fresh}>New session<kbd aria-hidden="true">N</kbd></button>` : `<a href="/#new" ${fresh}>New session<kbd aria-hidden="true">N</kbd></a>`}
-    <nav aria-label="Pages"><ul>${tab('/', 'Sessions', 'runs-overview')}${tab('/skills', 'Skills', 'runs-skills')}${tab('/tailscale', 'Tailscale', 'runs-tailscale')}</ul></nav>
+    <nav aria-label="Pages"><ul>${tab('/', 'Sessions', 'runs-overview')}${tab('/workflows', 'Workflows', 'runs-workflows')}${tab('/skills', 'Skills', 'runs-skills')}${tab('/tailscale', 'Tailscale', 'runs-tailscale')}</ul></nav>
     <details class="live" data-test-id="sidebar-live">
       <summary data-test-id="sidebar-live-toggle"><span>Active now</span><span class="badge num" hidden></span></summary>
       <ul class="scroll" aria-label="Active sessions" data-test-id="sidebar-live-list" hidden></ul>
+      <div class="ghosts" aria-hidden="true"><i style="width: 80%"></i><i style="width: 62%"></i><i style="width: 71%"></i></div>
       <p class="none" data-test-id="sidebar-live-empty" hidden>Nothing is running. A session shows here when it works or needs you.</p>
     </details>
     <button type="button" class="btn icon" popovertarget="keys" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" data-test-id="nav-shortcuts">?</button>
@@ -419,6 +428,7 @@ body:not(.split) .strip > .host { display: none; }
     waits.hidden = !n;
     list.hidden = !rows.length;
     none.hidden = !!rows.length;
+    $('.ghosts', box).hidden = true;
     waiting(n);
   }
 
@@ -669,7 +679,7 @@ body:not(.split) .strip > .host { display: none; }
       if (document.hidden) return;
       try {
         live((await (await fetch('/api/runs')).json()).sessions);
-      } catch { /* the next poll tries again */ }
+      } catch { $('.ghosts', box).hidden = true; /* the next poll tries again */ }
       clearTimeout(timer);
       timer = setTimeout(poll, 4000);
     };
@@ -677,5 +687,46 @@ body:not(.split) .strip > .host { display: none; }
     poll();
   }
 
-  return { $, $$, el, put, set, count, icon, mark, sync, md, live, working, onLive, toast, makePanel, makeCanvas, onKeys, walk, keyed: () => keyed };
+  // The first click asks, the second acts. Cancel comes first, so that a double click does nothing.
+  // words: the button, the button that confirms, and what shows meanwhile.
+  function makeConfirm([text, confirm, busy], testId, act) {
+    const box = el('div', 'halt'), add = (className, text, id, act) => {
+      const b = el('button', `btn ${className}`, text);
+      b.type = 'button';
+      b.dataset.testId = id;
+      b.onclick = act;
+      box.append(b);
+      return b;
+    };
+    const show = (asks) => { first.hidden = asks; cancel.hidden = sure.hidden = note.hidden = !asks; box.classList.toggle('asks', asks); };
+    const first = add('risk', text, testId, () => { show(true); cancel.focus(); });
+    const cancel = add('quiet', 'Cancel', `${testId}-cancel`, () => { show(false); first.focus(); });
+    const sure = add('risk', confirm, `${testId}-confirm`, async () => {
+      show(false);
+      first.disabled = true;
+      put(first, busy);
+      await act();
+      first.disabled = false;
+      put(first, text);
+    });
+    const note = el('p');
+    note.id = `${testId}-note`;
+    first.after(note);
+    box.onkeydown = (e) => { if (e.key === 'Escape' && first.hidden) { e.stopPropagation(); cancel.click(); } };
+    set(box, { role: 'group' });
+    show(false);
+    // label: what it does, in full. about: what the user has to know before confirming.
+    box.update = (on, label, about = '') => {
+      if (!on) show(false);
+      box.hidden = !on;
+      put(note, about);
+      if (about) set(sure, { 'aria-describedby': note.id });
+      set(box, { 'aria-label': label });
+      set(first, { 'aria-label': label });
+      set(sure, { 'aria-label': `Confirm: ${label[0].toLowerCase()}${label.slice(1)}` });
+    };
+    return box;
+  }
+
+  return { $, $$, el, put, set, count, icon, mark, sync, md, live, working, onLive, toast, makePanel, makeCanvas, makeConfirm, onKeys, walk, keyed: () => keyed };
 })();

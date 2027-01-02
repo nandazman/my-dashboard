@@ -1,0 +1,860 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="open-token" content="{{OPEN_TOKEN}}">
+<title>{{HOST}} · Workflows · Agent Dashboard</title>
+<style>
+  /* Colours, sidebar, side panel, buttons and the canvas grid are in nav.js. The dialog looks like the one of index.html. */
+  #sub { grid-area: 1 / 2; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.75rem 1.25rem; }
+  #sub h1 { font-size: 1.14rem; font-weight: 600; margin-right: 0.3rem; }
+  #body { display: grid; grid-template-columns: 14.5rem minmax(0, 1fr); border-top: 1px solid var(--line); }
+  #flows { display: flex; flex-direction: column; gap: 0.8rem; min-height: 0; padding: 0.9rem 0.8rem; border-right: 1px solid var(--line); }
+  #flows ul { min-height: 0; }
+  #flows li + li { margin-top: 2px; }
+  .pick-flow { display: grid; grid-template-columns: minmax(0, 1fr) 1rem; column-gap: 0.5rem; align-items: center; width: 100%; padding: 0.5rem 0.65rem; border-radius: 6px; }
+  .pick-flow .t { font-weight: 600; } .pick-flow .s { grid-column: 1 / -1; color: var(--muted); font-size: 0.86rem; }
+  .pick-flow[aria-current] { background: var(--tint); box-shadow: inset 0 0 0 1.5px var(--accent); }
+  #flow { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; }
+  #flow > :not(.bar) { grid-row: 2; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.7rem 1.25rem; border-bottom: 1px solid var(--line); }
+  .bar h2 { font-size: 1.14rem; line-height: 2.15rem; font-weight: 600; }
+  .bar .name { display: flex; align-items: center; min-width: 0; } .bar .name span { color: var(--muted); }
+  .bar .name input { field-sizing: content; min-width: 4rem; max-width: 20rem; border-color: transparent; background: none; padding: 0 0.3rem; font-weight: 600; font-size: 1.14rem; }
+  .bar .name input[aria-invalid="true"] { border-color: var(--warn); }
+  .bar .gap { margin-left: auto; }
+  .bar .error { flex: 1 1 100%; order: 1; margin: 0; }
+  .in { width: 100%; min-width: 0; height: 2.15rem; padding: 0 0.65rem; border: 1px solid var(--done); border-radius: 6px; background-color: var(--surface); color: var(--text); font: inherit; }
+  textarea.in { display: block; height: auto; field-sizing: content; min-height: 7.6rem; max-height: 22rem; padding: 0.5rem 0.65rem; resize: vertical; }
+  .in::placeholder { color: var(--muted); } .in[aria-invalid="true"] { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
+  .problem { color: var(--warn) !important; font-weight: 600 !important; }
+  .fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.75rem; }
+  .lab { display: block; margin-bottom: 0.25rem; padding: 0; color: var(--muted); font-size: 0.93rem; }
+  fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+  .choice { display: flex; padding: 2px; border-radius: 7px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
+  .choice label { position: relative; flex: 1; display: grid; place-items: center; min-height: 1.9rem; border-radius: 5px; cursor: pointer; }
+  .choice input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+  .choice label:has(:checked) { background: var(--tint); color: var(--accent); font-weight: 600; }
+  .choice label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .check { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 0.55rem; cursor: pointer; } .check input { width: 1.1rem; height: 1.1rem; margin: 0.2rem 0 0; accent-color: var(--accent); }
+  .check small { grid-column: 2; color: var(--muted); font-size: 0.86rem; }
+  .error { color: var(--warn); font-weight: 600; font-size: 0.93rem; margin-top: 0.35rem; overflow-wrap: anywhere; } .error:empty { display: none; }
+  .refs { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; margin-top: 0.45rem; color: var(--muted); font-size: 0.86rem; }
+  .refs button { max-width: 100%; padding: 0.1rem 0.45rem; border-radius: 5px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); font-family: var(--mono); color: var(--text); overflow-wrap: anywhere; }
+  .tag { flex: none; padding: 0 0.45rem; border-radius: 99px; box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); font-size: 0.86rem; font-weight: 400; white-space: nowrap; }
+  .blank { display: grid; justify-items: start; align-content: start; gap: 0.8rem; max-width: 34rem; padding: 2.5rem 1.5rem; } .blank h2 { font-size: 1.14rem; font-weight: 600; } .blank p { color: var(--muted); overflow-wrap: anywhere; }
+  .adds { display: flex; flex-wrap: wrap; gap: 0.35rem; } .adds .btn { font-weight: 400; } .adds svg { width: 0.95rem; }
+
+  #edit { display: grid; grid-template-columns: minmax(0, 1fr) 22rem; min-height: 0; }
+  #stage { min-height: 0; } .wires circle { fill: var(--done); stroke: var(--surface); stroke-width: 2; }
+  .box { position: absolute; display: flex; flex-direction: column; width: 208px; height: 128px; padding: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: 0 1px 2px #0000000d; font-size: 13px; line-height: 18px; cursor: grab; touch-action: none; }
+  .box > span { display: block; padding: 0 11px; } .box .h { display: flex; align-items: baseline; gap: 8px; padding: 7px 11px 6px; border-bottom: 1px solid var(--line); border-radius: 7px 7px 0 0; background: var(--bg); } .box .h b { flex: 1; min-width: 0; font-weight: 600; font-size: 13.5px; } .box .h span { color: var(--muted); font-size: 12.5px; }
+  .box .m { padding-top: 6px; color: var(--muted); font-size: 12.5px; } .box .p { padding-top: 2px; }
+  .box .g { display: flex; gap: 5px; padding-top: 8px; } .box .tag { font-size: 12px; }
+  .box.task { width: 110px; height: 52px; } .box.task .h { height: 100%; align-items: center; border: 0; border-radius: 7px; }
+  .box.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); } .box.on .h { background: var(--tint); } .box.bad:not(.on) { border-color: var(--warn); }
+  .group { position: absolute; border: 1.4px dashed var(--done); border-radius: 12px; background: color-mix(in srgb, var(--accent) 3%, transparent); } .group.on { border: 1.4px solid var(--accent); }
+  .group > button { width: 100%; height: 34px; padding: 0 13px; color: var(--muted); font-size: 13px; cursor: grab; touch-action: none; } .group.on > button { color: var(--accent); font-weight: 600; } .group.bad > button { color: var(--warn); }
+  #stage .wires path { opacity: 0.8; stroke-width: 1.8; } #stage .wires .back { stroke-dasharray: 2 5; stroke-linecap: round; } #stage .wires .ref { stroke: var(--accent); stroke-dasharray: 6 5; opacity: 1; }
+  #stage > .adds { position: absolute; left: 0.75rem; top: 0.75rem; max-width: calc(100% - 1.5rem); padding: 0.3rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); cursor: default; gap: 0.1rem; } #stage > .adds .btn { height: 1.9rem; padding: 0 0.55rem; }
+  #stage > .blank { position: absolute; left: 0.5rem; top: 3.5rem; cursor: default; }
+  #inspect { padding: 1rem 1.1rem 3rem; border-left: 1px solid var(--line); background: var(--surface); } #inspect h2 { margin-bottom: 0.8rem; font-size: 1.14rem; font-weight: 600; }
+  .hint { color: var(--muted); } .hint + .hint { margin-top: 0.7rem; }
+  #inspect .ends { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 1rem; padding-top: 0.7rem; border-top: 1px solid var(--line); }
+  .danger { color: var(--danger); }
+
+  #runs { padding: 1rem 1.25rem 4rem; }
+  .run-row { border: 1px solid transparent; border-radius: 9px; } .run-row.on { border-color: var(--line); background: var(--surface); margin: 0.4rem 0; }
+  .run-row > button { display: grid; grid-template-columns: 1rem minmax(0, 1fr) auto; column-gap: 0.8rem; align-items: center; width: 100%; padding: 0.55rem 1rem; border-radius: 8px; }
+  .run-row .t { font-weight: 600; } .run-row .sub { grid-column: 2; color: var(--muted); font-size: 0.93rem; } .run-row .chev { grid-area: 1 / 3 / 3 / 4; color: var(--muted); } .run-row [aria-expanded="true"] .chev { transform: rotate(180deg); }
+  .mark { color: var(--muted); } .mark.waiting { color: var(--warn); }
+  .more { padding: 0.2rem 1rem 1rem 2.8rem; } .more .why { margin: 0 0 0.7rem; padding: 0.6rem 0.8rem; border-radius: 7px; background: var(--wait-tint); overflow-wrap: anywhere; }
+  .more .where { margin-bottom: 0.7rem; color: var(--muted); font-size: 0.93rem; overflow-wrap: anywhere; white-space: pre-line; }
+  .call { display: grid; grid-template-columns: 1rem 8rem minmax(0, 1fr) 4.5rem 6rem 6rem; gap: 0.8rem; align-items: center; width: 100%; padding: 0.4rem 0.6rem; border-radius: 6px; }
+  .call.head { color: var(--muted); font-size: 0.86rem; } .call .r { text-align: right; } .call span:nth-child(3) { color: var(--muted); } .more li + li { border-top: 1px solid var(--line); }
+  .more .foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin-top: 0.8rem; color: var(--muted); font-size: 0.93rem; }
+  #view pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.93rem/1.5 var(--mono); }
+
+  .dialog { width: min(38rem, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; padding: 1.4rem; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); color: var(--text); box-shadow: 0 24px 64px #0004; overscroll-behavior: contain; transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out); }
+  .dialog[open] { @starting-style { opacity: 0; transform: scale(0.98); } }
+  .dialog::backdrop { background: #0006; }
+  .dialog h2 { font-size: 1.14rem; line-height: 1.4; font-weight: 600; overflow-wrap: anywhere; }
+  .dialog .lab { margin: 1rem 0 0.3rem; font-size: 1rem; }
+  .dialog textarea { min-height: 9rem; }
+  .folder { display: flex; gap: 0.4rem; } .folder select { flex: 1; } .folder .btn { flex: none; }
+  .may { margin-top: 1rem; padding: 0.7rem 0.9rem; border-radius: 7px; background: var(--bg); } .may.writes { background: var(--wait-tint); }
+  .may ul { margin-top: 0.3rem; } .may li { overflow-wrap: anywhere; } .may li + li { margin-top: 0.15rem; }
+  .acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.4rem; margin-top: 1.1rem; }
+  .btn.stop { background: var(--danger); color: var(--bg); }
+
+  @media (hover: hover) and (pointer: fine) { .pick-flow:not([aria-current]):hover, .run-row:not(.on) > button:hover, button.call:hover { background: var(--tint); } .refs button:hover { color: var(--accent); } .bar .name input:hover { border-color: var(--line); } .btn.stop:hover { background: color-mix(in srgb, var(--danger) 88%, var(--text)) !important; } }
+  @media (pointer: coarse) { .in, .refs button, .choice label { min-height: 44px; } #stage > .adds .btn { height: 44px; } }
+  @media (max-width: 1100px) { #edit { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; } #inspect { max-height: 45vh; border-left: 0; border-top: 1px solid var(--line); } }
+  @media (max-width: 760px) {
+    #sub { grid-area: 2 / 1; padding: 0.75rem 1rem; }
+    #body { display: block; overflow: auto; } #flows { border-right: 0; border-bottom: 1px solid var(--line); } #flow { display: block; } .bar { padding: 0.7rem 1rem; } .bar .gap { margin-left: 0; }
+    #edit { display: block; } #stage { height: 60vh; } #inspect { max-height: none; } #runs { padding: 1rem 0.5rem 3rem; } .more { padding-left: 1rem; }
+    .call { grid-template-columns: 1rem minmax(0, 1fr) auto; } .call span:nth-child(n + 5), .call.head { display: none; } .call span:nth-child(3) { grid-row: 2; grid-column: 2 / -1; }
+  }
+  @media (prefers-reduced-motion: reduce) { .dialog, .dialog[open] { transform: none; transition: none; } }
+</style>
+</head>
+<body>
+<script nonce="{{NONCE}}" src="/nav.js"></script>
+<div id="sub"><h1>Workflows</h1>{{HOST_BADGE}}<p class="empty" id="status" role="status">Loading…</p></div>
+<main id="body" tabindex="-1">
+  <nav id="flows" aria-label="Workflows">
+    <button type="button" class="btn soft" id="new" data-test-id="workflows-new">New workflow</button>
+    <ul id="list" class="scroll"></ul>
+    <button type="button" class="pick-flow" id="all" data-test-id="workflows-all-runs"><span class="t">All runs</span></button>
+  </nav>
+  <section id="flow" aria-label="Workflow" hidden>
+    <div class="bar">
+      <h2 id="all-title">All runs</h2>
+      <div class="name" id="naming"><input class="in" id="name" maxlength="60" aria-label="Name of the workflow" aria-describedby="name-error" autocomplete="off" spellcheck="false" data-test-id="workflows-name"><span>.json</span></div>
+      <span class="tag" id="unsaved">Not saved</span>
+      <button type="button" class="btn quiet problem" id="problems" title="Show the first problem" data-test-id="workflows-show-problem"></button>
+      <div class="toggle gap" id="views" role="group" aria-label="View"><button type="button" data-view="edit" data-test-id="workflows-view-edit">Canvas</button><button type="button" data-view="runs" data-test-id="workflows-view-runs">Runs</button></div>
+      <button type="button" class="btn quiet" id="delete" data-test-id="workflows-delete">Delete…</button>
+      <button type="button" class="btn soft" id="save" data-test-id="workflows-save">Save</button>
+      <button type="button" class="btn main" id="start" data-test-id="workflows-run">Run…</button>
+      <p class="error" id="name-error" role="status"></p>
+    </div>
+    <div id="edit">
+      <div id="stage" class="stage" tabindex="0" role="group" aria-label="Canvas. Drag a step to move it, or use the arrow keys on it. Drag the background to pan.">
+        <div class="world" id="world"><div id="groups"></div><svg class="wires" id="lines" aria-hidden="true"></svg><div id="boxes"></div><svg class="wires" id="dots" aria-hidden="true"></svg></div>
+        <div class="blank" id="no-steps"><h2>No steps yet</h2><p>Add the first one from the bar above. It gets wired to the task.</p></div>
+        <div class="adds" id="adds" role="group" aria-label="Add a step"></div>
+        <div class="zoom" id="zoom" role="group" aria-label="Zoom"><button type="button" class="btn" data-zoom="0.8" aria-label="Zoom out" title="Zoom out" data-test-id="canvas-zoom-out"></button><button type="button" class="btn" data-zoom="1.25" aria-label="Zoom in" title="Zoom in" data-test-id="canvas-zoom-in"></button><button type="button" class="btn" data-zoom="fit" title="Fit everything (F)" data-test-id="canvas-fit">Fit</button><button type="button" class="btn" data-zoom="tidy" title="Put all steps back in rows" data-test-id="workflows-tidy">Tidy up</button></div>
+      </div>
+      <aside id="inspect" class="scroll" aria-label="Settings"></aside>
+    </div>
+    <div id="runs" class="scroll"><ul id="run-list"></ul><div class="blank" id="no-runs"><h2>No runs yet</h2><p>Each run is kept here with its task, and the prompt, output, time and tokens of every step.</p></div></div>
+    <div class="blank" id="no-flow"><h2></h2><p></p><button type="button" class="btn main" id="empty-new" data-test-id="workflows-empty-new">New workflow</button></div>
+  </section>
+</main>
+<dialog id="run-dialog" class="dialog" aria-labelledby="run-title" data-test-id="workflows-run-dialog"><form id="run-form">
+  <h2 id="run-title"></h2>
+  <label class="lab" for="run-task">Task</label>
+  <textarea class="in" id="run-task" name="task" required maxlength="12000" autocomplete="off" placeholder="Add a --version flag…" data-test-id="workflows-run-task"></textarea>
+  <label class="lab" for="run-folder">Folder</label>
+  <div class="folder"><select class="in" id="run-folder" name="folder" required data-test-id="workflows-run-folder"></select><button type="button" class="btn soft" id="run-pick" data-test-id="workflows-run-open-folder">Open folder…</button></div>
+  <div class="may" id="may" data-test-id="workflows-run-permissions"><p></p><ul></ul></div>
+  <p class="error" id="run-error" role="alert"></p>
+  <div class="acts"><button type="button" class="btn quiet" data-close data-test-id="workflows-run-cancel">Cancel</button><button type="submit" class="btn main" id="run-go" data-test-id="workflows-run-start"></button></div>
+</form></dialog>
+<dialog id="delete-dialog" class="dialog" aria-labelledby="delete-title" data-test-id="workflows-delete-dialog">
+  <h2 id="delete-title"></h2><p class="hint">This cannot be undone. Its past runs stay under “All runs”.</p>
+  <p class="error" id="delete-error" role="alert"></p>
+  <div class="acts"><button type="button" class="btn quiet" data-close data-test-id="workflows-delete-cancel">Cancel</button><button type="button" class="btn stop" id="delete-go" data-test-id="workflows-delete-confirm">Delete workflow</button></div>
+</dialog>
+<script type="module" nonce="{{NONCE}}">
+// The rules come from the runner itself, so the page and the command line agree.
+import { check, COND, NAME, REF } from '/validate.mjs';
+const { $, $$, put, set, count, icon, mark, sync, toast } = Dash;
+const TOKEN = $('meta[name="open-token"]').content;
+const TOOL = { claude: 'Claude', opencode: 'opencode', codex: 'Codex' };
+const SKILL_TOOL = { claude: 'Claude Code', opencode: 'opencode', codex: 'Codex' }; // as /api/skills names them
+const NAMES = { agent: 'Agent step', parallel: 'Parallel', loop: 'Loop', if: 'If' };
+const SVG = 'http://www.w3.org/2000/svg';
+
+// Flows, tasks and outputs are untrusted: they only go in as text or as the value of an attribute, never as HTML.
+function h(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on') || k === 'value' || k === 'checked' || k === 'selected') node[k] = v;
+    else node.setAttribute(k === 'test' ? 'data-test-id' : k, v === true ? '' : v);
+  }
+  node.append(...kids.flat().filter((kid) => kid || kid === 0));
+  return node;
+}
+const shape = (tag, attrs) => { const n = document.createElementNS(SVG, tag); set(n, attrs); return n; };
+
+async function call(address, body) {
+  const res = await fetch(address, body && { method: 'POST', headers: { 'content-type': 'application/json', 'x-open-token': TOKEN }, body: JSON.stringify(body) });
+  const answer = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(answer.message || `The server answered ${res.status}.`);
+  return answer;
+}
+
+/* ---------- The flow: the same objects as in the file ---------- */
+const kind = (s) => (s.parallel ? 'parallel' : s.loop ? 'loop' : 'if' in s ? 'if' : 'agent');
+const inner = (s) => s.parallel || s.loop?.steps || s.then || [];
+function* walk(steps, parent = null) { for (const s of steps) { yield { s, list: steps, parent }; yield* walk(inner(s), s); } }
+const all = (f = cur.flow) => [...walk(f.steps)];
+const agents = (f) => all(f).map((x) => x.s).filter((s) => kind(s) === 'agent');
+const placeOf = (s) => all().find((x) => x.s === s);
+const ids = new WeakMap(); let lastId = 0;
+const uid = (s) => { if (!ids.has(s)) ids.set(s, `s${++lastId}`); return ids.get(s); };
+// A file can hold anything. One without the right shape is not drawn.
+const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const drawable = (list) => Array.isArray(list) && list.every((s) => isObject(s) && (!s.loop || isObject(s.loop)) && (kind(s) === 'agent' || drawable(inner(s))));
+
+const condOf = (s) => String((kind(s) === 'loop' ? s.loop.until : s.if) ?? '');
+const condText = (s) => { const m = condOf(s).match(COND); return m ? `${m[2]} ${m[1] ? 'does not pass' : 'passes'}` : '…'; };
+const says = (s) => ({ agent: () => String(s.id), parallel: () => 'Parallel, wait for all', loop: () => `Loop, up to ${s.loop.max || '?'} rounds until ${condText(s)}`, if: () => `If ${condText(s)}` })[kind(s)]();
+
+/* ---------- State ---------- */
+// One for each flow: { name, was: its saved name or null, changed, flow, places: step -> {x, y}, moved, cam, clean, broken }
+const flows = [];
+let cur = null, picked = null, view = 'edit', openRun = null; // view: edit, runs, or all for the runs of every flow
+let result = { errors: [], scopes: new Map() }, runs = [], skills = [], loaded = false;
+
+const TASK = { task: true }; // the box that stands for the task
+const placesOf = (f) => [TASK, ...all(f.flow).map((x) => x.s)].map((s) => { const r = rect(s, f); return [Math.round(r.x), Math.round(r.y)]; });
+const snap = (f) => JSON.stringify([f.name, f.flow, f.moved && !f.broken ? placesOf(f) : null]);
+const isDirty = (f) => snap(f) !== f.clean;
+
+function addFlow({ name, text, places, changed }) {
+  const f = { name, was: name, changed, flow: { steps: [] }, places: new Map(), moved: false, cam: null, broken: '' };
+  try {
+    const flow = JSON.parse(text);
+    if (isObject(flow) && drawable(flow.steps)) f.flow = flow;
+    else f.broken = check(flow).errors[0]?.message || 'The steps are not a list.';
+  } catch (e) { f.broken = e.message; }
+  const steps = [TASK, ...all(f.flow).map((x) => x.s)];
+  f.moved = !f.broken && places?.length === steps.length;
+  if (f.moved) steps.forEach((s, i) => f.places.set(s, { x: places[i][0], y: places[i][1] }));
+  else tidy(f);
+  f.clean = snap(f);
+  flows.push(f);
+  return f;
+}
+function newFlow() {
+  let name = 'untitled';
+  for (let n = 2; flows.some((f) => f.name.toLowerCase() === name); n++) name = `untitled-${n}`;
+  const f = { name, was: null, changed: 0, flow: { steps: [] }, places: new Map(), moved: false, cam: null, broken: '', clean: '' };
+  tidy(f);
+  flows.push(f);
+  go(() => { cur = f; picked = null; view = 'edit'; });
+  $('#name').focus();
+  $('#name').select();
+}
+
+/* ---------- Places on the canvas ---------- */
+const W = 208, H = 128, GAP = 46, PAD = 18, TOP = 38, PORT = 18; // PORT: how far below its top a wire meets a box
+const size = (s) => (s === TASK ? { w: 110, h: 52 } : kind(s) === 'agent' ? { w: W, h: H } : { w: 244, h: 110 });
+const foot = (s) => (kind(s) === 'loop' ? 34 : PAD);
+// Plain steps go in a row; each block starts a row of its own.
+function tidy(f) {
+  const put = (s, x, y) => {
+    if (!inner(s).length) { f.places.set(s, { x, y }); return size(s); }
+    let w = 0, h = 0;
+    for (const c of inner(s)) {
+      const r = s.parallel ? put(c, x + PAD, y + TOP + h + (h && 16)) : put(c, x + PAD + w + (w && GAP), y + TOP);
+      if (s.parallel) { h += r.h + (h && 16); w = Math.max(w, r.w); } else { w += r.w + (w && GAP); h = Math.max(h, r.h); }
+    }
+    return { w: w + 2 * PAD, h: h + TOP + foot(s) };
+  };
+  f.places.clear();
+  f.places.set(TASK, { x: 0, y: PORT - 26 });
+  let x = 110 + GAP, y = 0, high = 52;
+  for (const s of f.flow.steps) {
+    const block = kind(s) !== 'agent';
+    if (block && x) { y += high + 50; x = 0; high = 0; }
+    const r = put(s, x, y);
+    x += r.w + GAP; high = Math.max(high, r.h);
+    if (block) { y += high + 50; x = 0; high = 0; }
+  }
+  f.moved = false;
+  f.cam = null;
+}
+// A block is as big as what is in it.
+function rect(s, f = cur) {
+  const list = s === TASK ? [] : inner(s);
+  if (!list.length) return { ...f.places.get(s), ...size(s) };
+  const rs = list.map((c) => rect(c, f)), x = Math.min(...rs.map((r) => r.x)) - PAD, y = Math.min(...rs.map((r) => r.y)) - TOP;
+  return { x, y, w: Math.max(...rs.map((r) => r.x + r.w)) + PAD - x, h: Math.max(...rs.map((r) => r.y + r.h)) + foot(s) - y };
+}
+// A change of the steps. What the user has placed stays: only `s` gets a new place, beside what is before it.
+function restep(s, act) {
+  const blocks = new Map(all().filter((x) => inner(x.s).length).map((x) => [x.s, rect(x.s)]));
+  act();
+  const at = s && placeOf(s);
+  if (!cur.moved) return tidy(cur);
+  for (const [block, r] of blocks) if (!inner(block).length) cur.places.set(block, { x: r.x, y: r.y });
+  if (!at) return;
+  const before = at.list[at.list.indexOf(s) - 1], parent = at.parent && (blocks.get(at.parent) || { ...cur.places.get(at.parent) });
+  let x = 156, y = 0;
+  if (before) { const r = rect(before); [x, y] = at.parent?.parallel ? [r.x, r.y + r.h + 16] : [r.x + r.w + GAP, r.y]; } else if (parent) [x, y] = [parent.x + PAD, parent.y + TOP];
+  const own = new Set([s, ...[...walk(inner(s))].map((c) => c.s)]), from = new Map(cur.places);
+  if (!from.has(s) && !inner(s).length) from.set(s, { x, y });
+  for (const c of own) if (from.has(c)) cur.places.set(c, from.get(c));
+  const old = rect(s), others = all().map((o) => o.s).filter((o) => !own.has(o) && !inner(o).length).map((o) => rect(o));
+  while (others.some((o) => x < o.x + o.w && o.x < x + old.w && y < o.y + o.h && o.y < y + old.h)) y += 24;
+  shift(s, cur.places, x - old.x, y - old.y);
+}
+function shift(s, from, dx, dy) {
+  for (const c of s === TASK ? [TASK] : [s, ...[...walk(inner(s))].map((x) => x.s)]) if (from.has(c)) cur.places.set(c, { x: from.get(c).x + dx, y: from.get(c).y + dy });
+}
+
+/* ---------- Canvas ---------- */
+const port = (r) => r.y + (r.h === 52 ? 26 : PORT);
+function curve(a, b) {
+  const x = a.x + a.w, y = port(a), v = port(b);
+  if (b.x >= x + 12) { const m = (x + b.x) / 2; return `M${x} ${y}C${m} ${y} ${m} ${v} ${b.x} ${v}`; }
+  const mid = b.y > a.y + a.h ? (a.y + a.h + b.y) / 2 : Math.max(a.y + a.h, b.y + b.h) + 24; // back to the left: between the rows
+  return `M${x} ${y}C${x + 50} ${y} ${x + 50} ${mid} ${x - 20} ${mid}L${b.x + 20} ${mid}C${b.x - 50} ${mid} ${b.x - 50} ${v} ${b.x} ${v}`;
+}
+function drawWires() {
+  const lines = [], dots = [], line = (cls, d) => lines.push(shape('path', { class: cls, d })), dot = (x, y) => dots.push(shape('circle', { cx: x, cy: y, r: 5.5 }));
+  const chain = (list, last) => {
+    for (const s of list) {
+      if (last) { const a = rect(last), b = rect(s); line('', curve(a, b)); dot(a.x + a.w, port(a)); dot(b.x, port(b)); }
+      last = s;
+      if (!s.parallel) chain(inner(s), null);
+    }
+  };
+  chain(cur.flow.steps, TASK);
+  for (const { s } of all()) if (kind(s) === 'loop' && inner(s).length > 1) {
+    const a = rect(inner(s).at(-1)), b = rect(inner(s)[0]), r = rect(s), y = r.y + r.h - 12, x = a.x + a.w / 2, u = b.x + b.w / 2;
+    line('back', `M${x} ${a.y + a.h}Q${x} ${y} ${x - 20} ${y}L${u + 20} ${y}Q${u} ${y} ${u} ${b.y + b.h}`);
+  }
+  // Where the prompt of the chosen step gets its text.
+  if (picked && kind(picked) === 'agent') {
+    const scope = result.scopes.get(picked);
+    for (const id of new Set([...String(picked.prompt ?? '').matchAll(REF)].map((m) => m[1]))) {
+      const from = id === 'input' ? TASK : scope?.has(id) && agents().find((a) => a.id === id);
+      if (from) line('ref', curve(rect(from), rect(picked)));
+    }
+  }
+  $('#lines').replaceChildren(...lines);
+  $('#dots').replaceChildren(...dots);
+}
+function draw() {
+  if (!cur || view !== 'edit' || cur.broken) return;
+  const steps = all().map((x) => x.s), bad = new Set(result.errors.map((e) => e.at));
+  const at = (node, s, cls) => { const r = rect(s); node.className = `${cls}${picked === s ? ' on' : ''}${bad.has(s) ? ' bad' : ''}`; Object.assign(node.style, { left: `${r.x}px`, top: `${r.y}px` }); return r; };
+  sync($('#groups'), steps.filter((s) => kind(s) !== 'agent'), uid, (s) => h('div', null, h('button', { type: 'button', class: 'cut', 'data-node': uid(s), test: `workflows-block-${uid(s)}` })), (node, s) => {
+    const r = at(node, s, 'group');
+    Object.assign(node.style, { width: `${r.w}px`, height: `${r.h}px` });
+    put(node.firstChild, says(s) + (bad.has(s) ? ' · Problem' : ''));
+    set(node.firstChild, { 'aria-pressed': picked === s });
+  });
+  sync($('#boxes'), [TASK, ...steps.filter((s) => kind(s) === 'agent')], (s) => (s === TASK ? 'task' : uid(s)),
+    (s) => (s === TASK ? h('div', { 'data-node': 'task' }, h('span', { class: 'h' }, h('b', null, 'Task')))
+      : h('button', { type: 'button', 'data-node': uid(s) }, h('span', { class: 'h' }, h('b', { class: 'cut' }), h('span')), h('span', { class: 'm cut' }), h('span', { class: 'p cut' }), h('span', { class: 'g' }, h('span', { class: 'tag' }, 'Edits files'), h('span', { class: 'tag' }, 'Verdict'), h('span', { class: 'tag problem' }, 'Problem')))),
+    (node, s) => {
+      at(node, s, s === TASK ? 'box task' : 'box');
+      if (s === TASK) return;
+      const [head, model, prompt, tags] = node.children;
+      put(head.firstChild, s.id || 'No id');
+      put(head.lastChild, TOOL[s.tool] || 'No tool');
+      put(model, [s.model || 'default model', s.skill].filter(Boolean).join(' · '));
+      put(prompt, s.prompt || 'No prompt yet');
+      tags.children[0].hidden = !s.write; tags.children[1].hidden = !s.verdict; tags.children[2].hidden = !bad.has(s);
+      set(node, { 'aria-pressed': picked === s, 'data-test-id': `workflows-node-${s.id}` });
+    });
+  drawWires();
+  $('#no-steps').hidden = !!steps.length;
+  paint();
+}
+function fit() {
+  const stage = $('#stage'), rs = [TASK, ...cur.flow.steps].map((s) => rect(s)), x = Math.min(...rs.map((r) => r.x)), y = Math.min(...rs.map((r) => r.y));
+  const w = Math.max(...rs.map((r) => r.x + r.w)) - x, hh = Math.max(...rs.map((r) => r.y + r.h)) - y;
+  if (!stage.clientWidth) return;
+  const z = Math.max(0.3, Math.min(1, (stage.clientWidth - 70) / w, (stage.clientHeight - 130) / hh));
+  cur.cam = { z, x: (stage.clientWidth - w * z) / 2 - x * z, y: Math.max(64, (stage.clientHeight - hh * z) / 2) - y * z, auto: true };
+}
+function paint() {
+  if (!cur.cam) fit();
+  if (!cur.cam) return;
+  const { x, y, z } = cur.cam, g = 22 * z;
+  $('#world').style.transform = `translate(${x}px,${y}px) scale(${z})`;
+  Object.assign($('#stage').style, { backgroundSize: `${g}px ${g}px`, backgroundPosition: `${x}px ${y}px` });
+}
+function zoom(k, px = $('#stage').clientWidth / 2, py = $('#stage').clientHeight / 2) {
+  const c = cur.cam, z = Math.min(2, Math.max(0.3, c.z * k));
+  cur.cam = { z, x: px - (px - c.x) * z / c.z, y: py - (py - c.y) * z / c.z };
+  paint();
+}
+
+/* Drag a step, a whole block by its title, or the background. */
+let hold = null, dragged = false;
+const stepAt = (target) => { const id = target.closest?.('[data-node]')?.dataset.node; return id && (id === 'task' ? TASK : all().find((x) => uid(x.s) === id)?.s); };
+const stage = $('#stage');
+stage.addEventListener('pointerdown', (e) => {
+  dragged = false;
+  if (e.button || hold || e.target.closest('.adds, .zoom')) return;
+  hold = { id: e.pointerId, s: stepAt(e.target), x: e.clientX, y: e.clientY, from: new Map(cur.places), cam: { ...cur.cam } };
+});
+stage.addEventListener('pointermove', (e) => {
+  if (!hold || e.pointerId !== hold.id) return;
+  const dx = e.clientX - hold.x, dy = e.clientY - hold.y;
+  // A few pixels of jitter still counts as a click.
+  if (!dragged) { if (Math.hypot(dx, dy) < 4) return; dragged = true; stage.setPointerCapture(e.pointerId); stage.classList.add('drag'); }
+  if (hold.s) { shift(hold.s, hold.from, dx / hold.cam.z, dy / hold.cam.z); cur.moved = true; draw(); drawState(); } else { cur.cam = { z: hold.cam.z, x: hold.cam.x + dx, y: hold.cam.y + dy }; paint(); }
+});
+for (const type of ['pointerup', 'pointercancel']) addEventListener(type, () => { hold = null; stage.classList.remove('drag'); });
+stage.addEventListener('click', (e) => {
+  if (dragged) { dragged = false; return; }
+  if (e.target.closest('.adds, .zoom')) return;
+  const s = stepAt(e.target);
+  pick(s === TASK || !s ? null : s);
+});
+stage.addEventListener('wheel', (e) => { e.preventDefault(); const r = stage.getBoundingClientRect(); zoom(Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0014)), e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+stage.addEventListener('keydown', (e) => {
+  const by = { ArrowLeft: [-11, 0], ArrowRight: [11, 0], ArrowUp: [0, -11], ArrowDown: [0, 11] }[e.key], s = stepAt(e.target);
+  if (!by || e.ctrlKey || e.altKey || e.metaKey || (!s && e.target !== stage)) return;
+  e.preventDefault();
+  if (s) { shift(s, new Map(cur.places), ...by); cur.moved = true; draw(); drawState(); } else { const { x, y, z } = cur.cam; cur.cam = { z, x: x - by[0] * 7, y: y - by[1] * 7 }; paint(); }
+});
+$$('#zoom button').forEach((b, i) => {
+  if (i < 2) b.append(icon(i ? 'plus' : 'minus'));
+  const { zoom: how } = b.dataset;
+  b.onclick = () => { if (how === 'tidy') { tidy(cur); draw(); drawState(); } else if (how === 'fit') { fit(); paint(); } else zoom(Number(how)); };
+});
+// Until the user pans or zooms, everything stays in view.
+new ResizeObserver(() => { if (cur && view === 'edit' && !cur.broken && !hold && (!cur.cam || cur.cam.auto)) { fit(); paint(); } }).observe(stage);
+
+/* ---------- Changes of the steps ---------- */
+function make(k) {
+  if (k === 'parallel') return { parallel: [] };
+  if (k === 'loop') return { loop: { max: 2, until: '', steps: [] } };
+  if (k === 'if') return { if: '', then: [] };
+  let n = 1;
+  while (agents().some((a) => a.id === `step${n}`)) n++;
+  return { id: `step${n}`, tool: 'claude', prompt: '' };
+}
+// After the chosen step or at the end, and into a block that is empty or named.
+function add(k, into) {
+  const s = make(k), at = picked && placeOf(picked), fits = (block) => !block.parallel || k === 'agent';
+  if (!into && at && kind(picked) !== 'agent' && !inner(picked).length) into = picked;
+  restep(s, () => {
+    if (into && fits(into)) return inner(into).push(s);
+    // A parallel block holds agent steps only.
+    const near = at && !into && (at.parent && !fits(at.parent) ? placeOf(at.parent) : at);
+    if (near) near.list.splice(near.list.indexOf(near.s) + 1, 0, s);
+    else cur.flow.steps.push(s);
+  });
+  pick(s);
+  $('#inspect [data-field]')?.focus({ preventScroll: true });
+}
+function remove(s) {
+  const f = cur, { list } = placeOf(s), at = list.indexOf(s), before = new Map(f.places), { moved } = f;
+  restep(null, () => list.splice(at, 1));
+  pick(null);
+  toast(`Removed ${kind(s) === 'agent' ? `“${s.id}”` : 'the block and its steps'}.`, () => {
+    if (!flows.includes(f)) return;
+    list.splice(at, 0, s);
+    for (const [step, place] of before) if (!f.places.has(step)) f.places.set(step, place);
+    if (!f.moved && !moved) tidy(f);
+    go(() => { cur = f; view = 'edit'; picked = s; });
+  });
+}
+// Every place in the order that a step can have, in the order of the flow.
+function spots(s) {
+  const out = [], short = (b) => (b.parallel ? `Parallel (${inner(b).map((c) => c.id).join(', ') || 'empty'})` : b.loop ? `Loop until ${condText(b)}` : says(b));
+  const visit = (list, parent) => {
+    if (parent?.parallel) { if (kind(s) === 'agent') out.push({ list, at: list.length, text: `In ${short(parent)}`, here: list.includes(s) }); return; }
+    const rest = list.filter((x) => x !== s), now = list.indexOf(s);
+    out.push({ list, at: 0, text: parent ? `First in ${short(parent)}` : 'First', here: now === 0 });
+    rest.forEach((x, i) => { if (kind(x) !== 'agent') visit(inner(x), x); out.push({ list, at: i + 1, text: `After ${short(x)}`, here: now === i + 1 }); });
+  };
+  visit(cur.flow.steps, null);
+  return out;
+}
+function move(s, spot) {
+  if (spot.here) return;
+  restep(s, () => { const { list } = placeOf(s); list.splice(list.indexOf(s), 1); spot.list.splice(spot.at, 0, s); });
+  changed();
+}
+const setOr = (s, name, value) => { if (value) s[name] = value; else delete s[name]; };
+function setCond(s, no, id) { const text = id ? `${no}${id}.pass` : ''; if (kind(s) === 'loop') s.loop.until = text; else s.if = text; }
+
+/* ---------- Settings of the chosen step ---------- */
+const slot = (s, field) => h('p', { class: 'error', role: 'status', id: `${uid(s)}-${field}-error`, 'data-err': `${uid(s)}-${field}` });
+// The words of the runner, without what the place of the message already says.
+function words(e) {
+  if (e.field === 'prompt' && !e.at.prompt) return 'Write a prompt.';
+  if (e.field === 'cond' && !condOf(e.at)) return 'Choose a step that gives a verdict.';
+  if (e.field === 'steps' && e.at && !inner(e.at).length) return 'Add at least one step.';
+  const text = e.message.replace(/^step ".*?": /, '');
+  return `${text[0].toUpperCase()}${text.slice(1)}.`;
+}
+function field(s, name, label, control) {
+  const id = `${uid(s)}-${name}`;
+  set(control, { id, 'data-field': name, 'aria-describedby': `${id}-error` });
+  return h('div', null, h('label', { class: 'lab', for: id }, label), control, slot(s, name));
+}
+const option = (value, text, selected) => h('option', { value, selected }, text);
+function fillSkills(select, s) {
+  const names = skills.filter((k) => k.tools.includes(SKILL_TOOL[s.tool])).map((k) => k.name).sort((a, b) => a.localeCompare(b));
+  const gone = s.skill && !names.includes(s.skill);
+  select.replaceChildren(option('', 'None', !s.skill), ...(gone ? [option(s.skill, skills.length ? `${s.skill} (not found for ${TOOL[s.tool]})` : s.skill, true)] : []), ...names.map((n) => option(n, n, n === s.skill)));
+}
+function agentFields(s) {
+  const u = uid(s), scope = result.scopes.get(s) || new Map();
+  const line = (name, more) => h('input', { class: 'in', value: String(s[name] ?? ''), autocomplete: 'off', spellcheck: 'false', test: `workflows-step-${name}`, ...more });
+  const prompt = h('textarea', { class: 'in', value: String(s.prompt ?? ''), test: 'workflows-step-prompt', oninput: () => { s.prompt = prompt.value; soft(); } });
+  const skill = h('select', { class: 'in', test: 'workflows-step-skill', onchange: () => { setOr(s, 'skill', skill.value); soft(); } });
+  fillSkills(skill, s);
+  const ref = (name, title) => h('button', { type: 'button', title, test: `workflows-insert-${name.replace('.', '-')}`, onclick: () => { prompt.setRangeText(`{${name}}`, prompt.selectionStart, prompt.selectionEnd, 'end'); prompt.oninput(); prompt.focus(); } }, `{${name}}`);
+  const refs = [...scope].flatMap(([id, verdict]) => [ref(id, 'The output of that step'), ...(verdict ? [ref(`${id}.pass`, 'From its verdict: true or false'), ref(`${id}.issues`, 'From its verdict: what is wrong')] : [])]);
+  const box = (name, label, about) => h('div', null, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: s[name] === true, 'data-field': name, test: `workflows-step-${name}`, onchange: (e) => { setOr(s, name, e.target.checked); changed(); } }), h('span', null, label), h('small', null, about)), slot(s, name));
+  const ask = field(s, 'prompt', 'Prompt', prompt);
+  ask.append(h('div', { class: 'refs' }, h('span', null, 'Insert'), ref('input', 'The task'), refs));
+  return [
+    field(s, 'id', 'Step id', line('id', { maxlength: 60, oninput: (e) => { s.id = e.target.value; soft(); } })),
+    h('fieldset', null, h('legend', { class: 'lab' }, 'Tool'), h('div', { class: 'choice' }, Object.entries(TOOL).map(([k, v]) => h('label', null, h('input', { type: 'radio', name: `${u}-tool`, checked: s.tool === k, 'data-field': 'tool', test: `workflows-step-tool-${k}`, onchange: () => { s.tool = k; changed(); } }), v))), slot(s, 'tool')),
+    field(s, 'model', 'Model', line('model', { placeholder: `Default of ${TOOL[s.tool] || 'the tool'}`, oninput: (e) => { setOr(s, 'model', e.target.value); soft(); } })),
+    field(s, 'skill', 'Skill', skill), ask,
+    box('write', 'May edit files', 'Otherwise it can only read.'), box('verdict', 'Gives a verdict', 'Ends with pass or not, and the issues.'),
+  ];
+}
+function blockFields(s) {
+  if (s.parallel) return [h('p', { class: 'hint' }, 'Its steps start together. The next step waits for all of them. Only one of them may edit files.')];
+  const k = kind(s), [, no = '', id = ''] = condOf(s).match(COND) || [], able = [...(result.scopes.get(s) || [])].filter(([, verdict]) => verdict).map(([n]) => n);
+  const step = h('select', { class: 'in', test: `workflows-${k}-step`, onchange: () => { setCond(s, no, step.value); changed(); } },
+    able.includes(id) ? null : option('', able.length ? 'Choose a step' : 'No step gives a verdict yet', true), able.map((n) => option(n, n, n === id)));
+  const passes = h('select', { class: 'in', 'aria-label': 'Passes or not', test: `workflows-${k}-passes`, onchange: () => { setCond(s, passes.value, id); changed(); } }, option('', 'passes', !no), option('!', 'does not pass', !!no));
+  const cond = field(s, 'cond', k === 'loop' ? 'Repeat until' : 'Run its steps only if', step);
+  step.after(h('div', { style: 'height: 0.4rem' }), passes);
+  const max = k === 'loop' && h('input', { class: 'in', type: 'number', min: 1, step: 1, value: s.loop.max ?? '', test: 'workflows-loop-max', oninput: () => { s.loop.max = max.value === '' ? null : Number(max.value); soft(); } });
+  return [max && field(s, 'max', 'Most rounds', max), cond, max && h('p', { class: 'hint' }, 'If it still is not so after the last round, the run stops with an error.')];
+}
+function drawInspector() {
+  const box = $('#inspect'), focused = box.contains(document.activeElement) && document.activeElement.dataset.testId, top = box.scrollTop;
+  if (!picked) {
+    box.replaceChildren(...(cur.flow.steps.length ? ['Choose a step or a block to change it.', 'New steps go after the chosen one, or at the end.'] : ['The settings of the chosen step show here.']).map((t) => h('p', { class: 'hint' }, t)));
+    return;
+  }
+  const s = picked, block = kind(s) !== 'agent', places = spots(s);
+  const order = h('select', { class: 'in', test: 'workflows-step-place', onchange: () => move(s, places[order.value]) }, places.map((p, i) => option(i, p.text, p.here)));
+  box.replaceChildren(h('h2', null, NAMES[kind(s)]),
+    h('div', { class: 'fields' }, slot(s, null), (block ? blockFields(s) : agentFields(s)).filter(Boolean), block && slot(s, 'steps'),
+      h('div', null, h('label', { class: 'lab', for: `${uid(s)}-place` }, 'Place in the order'), order)),
+    h('div', { class: 'ends' }, block && h('button', { type: 'button', class: 'btn soft', test: 'workflows-add-inside', onclick: () => add('agent', s) }, 'Add agent step inside'),
+      h('button', { type: 'button', class: 'btn danger', test: 'workflows-remove-step', onclick: () => remove(s) }, block ? 'Remove block and its steps' : 'Remove step')));
+  order.id = `${uid(s)}-place`;
+  box.scrollTop = top;
+  if (focused) $(`[data-test-id="${CSS.escape(focused)}"]`, box)?.focus({ preventScroll: true });
+}
+function pick(s) { if (s !== picked) $('#inspect').scrollTop = 0; picked = s; changed(); }
+
+/* ---------- Problems ---------- */
+function nameProblem() {
+  if (!NAME.test(cur.name)) return 'Use letters, digits, _ or - for the name, and start with a letter or digit.';
+  return flows.some((f) => f !== cur && f.name.toLowerCase() === cur.name.toLowerCase()) ? 'There is already a workflow with that name.' : '';
+}
+// After a change that keeps the fields: typing must not lose the cursor.
+function soft() {
+  result = check(cur.flow);
+  for (const p of $$('#inspect [data-err]')) {
+    const mine = result.errors.filter((e) => e.at && `${uid(e.at)}-${e.field}` === p.dataset.err);
+    put(p, [...new Set(mine.map(words))].join(' '));
+    const control = document.getElementById(p.id.replace(/-error$/, ''));
+    if (control) set(control, { 'aria-invalid': !!mine.length });
+  }
+  draw();
+  drawState();
+}
+function changed() { result = check(cur.flow); drawInspector(); soft(); }
+function goProblem() {
+  if (nameProblem()) { $('#name').focus(); return; }
+  const e = result.errors[0];
+  if (!e) return;
+  if (!cur.flow.steps.length) toast('Add a step first.');
+  go(() => { view = 'edit'; picked = e.at; });
+  const control = $(`#inspect [data-field="${e.field}"]`);
+  (control || $('#stage')).focus();
+  control?.scrollIntoView({ block: 'center' });
+}
+
+/* ---------- The bar and the list ---------- */
+const when = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+const short = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+const began = (r, as = when) => as.format(r.started ?? r.calls[0]?.started ?? r.changed);
+const runsOf = (f) => (f.was ? runs.filter((r) => r.name === f.was) : []);
+const MARKS = { running: 'running', failed: 'waiting', stopped: 'stopped', done: 'done' };
+const LABEL = { running: 'Running', failed: 'Stopped with an error', stopped: 'Stopped before its end', done: 'Finished' };
+
+// What changes with every key: the name, the number of problems, and whether it is saved.
+function drawState() {
+  const one = view !== 'all' && cur, broken = one && cur.broken, n = one && !broken ? result.errors.length : 0, wrong = one && !broken ? nameProblem() : '', dirty = one && !broken && isDirty(cur);
+  $('#problems').hidden = !n || !cur.flow.steps.length;
+  put($('#problems'), count(n, 'problem'));
+  put($('#name-error'), wrong);
+  set($('#name'), { 'aria-invalid': !!wrong });
+  $('#unsaved').hidden = !dirty;
+  $('#save').disabled = !dirty || saving;
+  drawList();
+}
+function drawList() {
+  sync($('#list'), flows, uid, (f) => h('li', null, h('button', { type: 'button', class: 'pick-flow', onclick: () => go(() => { cur = f; picked = null; openRun = null; if (view === 'all') view = 'edit'; }) }, h('span', { class: 't cut' }), h('span', { class: 'slot' }), h('span', { class: 's cut' }))), (li, f) => {
+    const button = li.firstChild, [name, state, about] = button.children, [last] = runsOf(f);
+    put(name, f.name || 'No name');
+    mark(state, last ? MARKS[last.status] : '');
+    put(about, [isDirty(f) ? 'not saved' : f.broken ? 'cannot be read' : count(agents(f.flow).length, 'step'), last ? (last.status === 'running' ? 'running now' : `last run ${began(last, short)}`) : 'never run'].join(' · '));
+    set(button, { 'data-test-id': `workflows-open-${f.name}` });
+    if (view !== 'all' && f === cur) set(button, { 'aria-current': 'true' }); else button.removeAttribute('aria-current');
+  });
+  if (view === 'all') set($('#all'), { 'aria-current': 'true' }); else $('#all').removeAttribute('aria-current');
+}
+function render() {
+  if (!loaded) return;
+  const one = view !== 'all' && cur, broken = one && cur.broken, none = view !== 'all' && !cur;
+  $('#flow').hidden = false;
+  $('#flow > .bar').hidden = none;
+  $('#all-title').hidden = view !== 'all';
+  for (const id of ['naming', 'views', 'delete', 'save', 'start']) $(`#${id}`).hidden = !one || (!!broken && !['views', 'delete'].includes(id));
+  if (broken) { $('#all-title').hidden = false; }
+  put($('#all-title'), view === 'all' ? 'All runs' : cur?.name || '');
+  if (one && $('#name').value !== cur.name) $('#name').value = cur.name;
+  const shown = one && runsOf(cur).length;
+  for (const b of $$('#views button')) { set(b, { 'aria-pressed': b.dataset.view === view }); if (b.dataset.view === 'runs') put(b, shown ? `Runs (${shown})` : 'Runs'); }
+  $('#edit').hidden = !one || view !== 'edit' || !!broken;
+  $('#runs').hidden = none || view === 'edit';
+  $('#no-flow').hidden = !(none || (broken && view === 'edit'));
+  put($('#no-flow h2'), broken ? 'This file cannot be shown' : 'No workflows yet');
+  put($('#no-flow p'), broken ? `Something else wrote it, and it is not a flow: ${broken.replace(/\.?$/, '.')} Fix the file, then reload the page.` : 'A workflow is a list of steps. Each step gives one prompt to Claude, Codex or opencode, and later steps can use what earlier ones found.');
+  $('#empty-new').hidden = !!broken;
+  if (one && !broken && view === 'edit') changed(); else drawState();
+  if (view !== 'edit') drawRuns();
+}
+
+/* ---------- The address: #<view>/<flow>/<run> ---------- */
+const address = () => `#${[view, view === 'all' ? '' : cur?.was || '', view === 'edit' ? '' : openRun || ''].map(encodeURIComponent).join('/').replace(/\/+$/, '')}`;
+function readAddress() {
+  let parts = [];
+  try { parts = location.hash.slice(1).split('/').map(decodeURIComponent); } catch {}
+  view = ['runs', 'all'].includes(parts[0]) ? parts[0] : 'edit';
+  cur = flows.find((f) => f.was && f.was === parts[1]) || cur || flows[0] || null;
+  openRun = parts[2] || null;
+  picked = null;
+}
+function go(act) {
+  act();
+  render();
+  if (location.hash !== address()) history.pushState(null, '', address());
+}
+addEventListener('popstate', () => { readAddress(); render(); });
+
+/* ---------- Save and delete ---------- */
+let saving = false;
+// True if the file has what the page shows.
+async function save() {
+  const f = cur;
+  if (saving) return false;
+  if (nameProblem() || result.errors.length) { goProblem(); return false; }
+  if (!isDirty(f)) return true;
+  saving = true;
+  drawState();
+  const sent = { name: f.name, was: f.was, changed: f.changed, text: `${JSON.stringify(f.flow, null, 2)}\n`, places: f.moved ? placesOf(f) : null }, clean = snap(f);
+  try {
+    const answer = await call('/api/workflow-save', sent);
+    Object.assign(f, { was: sent.name, changed: answer.changed, clean });
+    return true;
+  } catch (e) { toast(`Not saved. ${e.message}`); return false; } finally {
+    saving = false;
+    drawState();
+    if (cur === f) history.replaceState(null, '', address());
+  }
+}
+async function deleteFlow() {
+  const f = cur, button = $('#delete-go');
+  button.disabled = true;
+  put($('#delete-error'), '');
+  try {
+    if (f.was) await call('/api/workflow-delete', { name: f.was });
+    const at = flows.indexOf(f);
+    flows.splice(at, 1);
+    $('#delete-dialog').close();
+    go(() => { cur = flows[at] || flows[at - 1] || null; picked = null; openRun = null; view = 'edit'; });
+    toast(`Deleted “${f.was || f.name}”.`);
+    $('#body').focus({ preventScroll: true });
+  } catch (e) { put($('#delete-error'), `Not deleted. ${e.message}`); }
+  button.disabled = false;
+}
+addEventListener('beforeunload', (e) => { if (flows.some((f) => !f.broken && isDirty(f) && (f.was || f.flow.steps.length))) e.preventDefault(); });
+
+/* ---------- Runs ---------- */
+const number = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+const tokens = (n) => (n == null ? '–' : number.format(n));
+const secondsOf = (c) => (c.status === 'running' && c.started ? Math.max(0, Date.now() - c.started) / 1000 : c.seconds || 0);
+const took = (s) => (s < 60 ? `${Math.round(s)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`);
+const base = (p) => String(p || '').split(/[\\/]/).filter(Boolean).pop() || 'unknown folder';
+const total = (r, key) => (r.calls.some((c) => c[key] != null) ? r.calls.reduce((a, c) => a + (c[key] || 0), 0) : null);
+
+function drawRuns() {
+  const list = view === 'all' ? runs : runsOf(cur);
+  $('#no-runs').hidden = !!list.length;
+  sync($('#run-list'), list, (r) => r.id, (r) => h('li', null,
+    h('button', { type: 'button', test: `workflows-run-${r.id}`, onclick: () => go(() => { openRun = openRun === r.id ? null : r.id; }) }, h('span', { class: 'slot' }), h('span', { class: 't cut' }), h('span', { class: 'chev' }, icon('chev')), h('span', { class: 'sub num cut' })),
+    h('div', { class: 'more' }, h('p', { class: 'why' }), h('p', { class: 'where' }),
+      h('div', { class: 'call head' }, ['', 'Call', 'Tool and result', 'Time', 'Tokens in', 'Tokens out'].map((t, i) => h('span', { class: i > 2 && 'r' }, t))),
+      h('ul'), h('div', { class: 'foot' }, Dash.makeConfirm(['Stop', 'Confirm stop', 'Stopping…'], `workflows-stop-${r.id}`, () => stopRun(r.id)), h('button', { type: 'button', class: 'btn soft', test: 'workflows-run-again' }, 'Run again…'), h('span', null, 'Tokens in include cached ones.')))), (li, r) => {
+    const on = openRun === r.id, [head, more] = li.children, [state, task, , sub] = head.children;
+    li.className = `run-row${on ? ' on' : ''}`;
+    set(head, { 'aria-expanded': on });
+    mark(state, MARKS[r.status]);
+    put(task, r.task || 'No task');
+    put(sub, [LABEL[r.status], view === 'all' && (r.name || base(r.file)), base(r.cwd), began(r), count(r.calls.length, 'call'), `${took(r.calls.reduce((a, c) => a + secondsOf(c), 0))} of agent time`, `${tokens(total(r, 'input'))} tokens in, ${tokens(total(r, 'output'))} out`].filter(Boolean).join(' · '));
+    more.hidden = !on;
+    if (!on) return;
+    const [why, where, , calls, foot] = more.children, flow = flows.find((f) => f.was === r.name && r.name);
+    why.hidden = !r.error && r.status !== 'stopped';
+    put(why, r.error ? `${r.error} A run cannot be resumed, only started again.` : 'The runner ended before the run did. The files stay as the last step left them.');
+    // The line above shows a short task in full.
+    put(where, `${/.{80}|\n/.test(r.task) ? `${r.task}\n\n` : ''}Folder: ${r.cwd}${r.fromSession ? '\nStarted by a chat session.' : ''}`);
+    sync(calls, r.calls, (c) => c.call, (c) => h('li', null, h('button', { type: 'button', class: 'call num', test: `workflows-call-${c.call}`, onclick: () => showCall(r.id, c.call) }, h('span', { class: 'slot' }), h('span', { class: 'cut' }), h('span', { class: 'cut' }), h('span', { class: 'r' }), h('span', { class: 'r' }), h('span', { class: 'r' }))), (row, c) => {
+      const cells = row.firstChild.children;
+      mark(cells[0], MARKS[c.status]);
+      put(cells[1], c.call);
+      put(cells[2], [TOOL[c.tool], LABEL[c.status], c.verdict && (c.verdict.pass ? 'passed' : `did not pass: ${c.verdict.issues}`), c.error].filter(Boolean).join(' · '));
+      put(cells[3], c.status === 'stopped' ? '–' : took(secondsOf(c))); put(cells[4], tokens(c.input)); put(cells[5], tokens(c.output));
+    });
+    const [stop, again] = foot.children;
+    stop.update(r.status === 'running', 'Stop this run', 'Ends its agents now, and starts no more steps. Files that were changed stay changed.');
+    again.hidden = r.status === 'running' || !flow || !!flow.broken;
+    again.onclick = () => { go(() => { if (cur !== flow) { cur = flow; picked = null; } view = 'runs'; result = check(flow.flow); }); startDialog(r.task, r.cwd); };
+  });
+}
+
+// Says what happened. The runner ends its own agents, so this also works for a run from the command line.
+async function stopRun(run) {
+  try { toast((await call('/api/workflow-stop', { run })).message); } catch (e) { toast(e.message); }
+  await poll();
+  // The button is gone, and the focus with it.
+  if (document.activeElement === document.body) $(`[data-test-id="workflows-run-${CSS.escape(run)}"]`)?.focus({ preventScroll: true });
+}
+
+let shownCall = null; // { run, call, status }
+const panel = Dash.makePanel({ noun: 'call', testIds: { panel: 'workflows-call-panel', close: 'workflows-call-close', body: 'workflows-call-body' },
+  onStep(by) { const r = runs.find((x) => x.id === shownCall.run), next = r?.calls[r.calls.findIndex((c) => c.call === shownCall.call) + by]; if (next) showCall(r.id, next.call); },
+  onClose() { const from = shownCall; shownCall = null; if (from) $(`[data-test-id="workflows-call-${CSS.escape(from.call)}"]`)?.focus({ preventScroll: true }); } });
+async function showCall(run, name) {
+  const r = runs.find((x) => x.id === run), at = r.calls.findIndex((c) => c.call === name), c = r.calls[at];
+  const mine = shownCall = { run, call: name, status: c.status };
+  const section = (title, text) => h('section', null, h('h3', null, title), h('pre', null, text));
+  const facts = [LABEL[c.status], TOOL[c.tool], c.model || 'default model', took(secondsOf(c)), `${tokens(c.input)} tokens in, ${tokens(c.output)} out`, c.verdict && (c.verdict.pass ? 'passed' : 'did not pass')].filter(Boolean).join(' · ');
+  const top = [section('Result', facts), c.error && section('Error', c.error), c.verdict?.issues && section('Issues', c.verdict.issues)].filter(Boolean);
+  panel.show(at, r.calls.length, c.call);
+  panel.body.replaceChildren(...top, section('Output', 'Loading…'));
+  let rest;
+  try {
+    const { prompt, output } = await call(`/api/workflow-call?run=${encodeURIComponent(run)}&call=${encodeURIComponent(name)}`);
+    rest = [section('Output', output || (c.status === 'running' ? 'Not finished yet.' : 'Nothing.')), section('Prompt it got', prompt)];
+  } catch (e) { rest = [section('Output', `Could not read this call. ${e.message}`)]; }
+  // Another call may have been opened while this one was loading.
+  if (shownCall === mine) panel.body.replaceChildren(...top, ...rest);
+}
+
+let timer = 0;
+async function poll() {
+  clearTimeout(timer);
+  if (document.hidden) return;
+  try {
+    ({ runs } = await call('/api/workflow-runs'));
+    if (view === 'edit') drawList(); else render();
+    const now = shownCall && runs.find((r) => r.id === shownCall.run)?.calls.find((c) => c.call === shownCall.call);
+    if (now && now.status !== shownCall.status) showCall(shownCall.run, shownCall.call);
+  } catch { /* the next poll tries again */ }
+  clearTimeout(timer);
+  timer = setTimeout(poll, runs.some((r) => r.status === 'running') ? 2000 : 8000);
+}
+document.addEventListener('visibilitychange', poll);
+
+/* ---------- Start a run ---------- */
+// Folders are sent as the id of a session that ran there; only one from the folder window is sent as a path.
+const pickedFolders = new Set();
+async function listFolders(cwd) {
+  const select = $('#run-folder'), add = (dir, value, isPicked) => { const o = option(value, dir); if (isPicked) o.dataset.picked = ''; select.append(o); };
+  const first = option('', 'Reading folders…');
+  select.replaceChildren(first);
+  for (const dir of pickedFolders) add(dir, dir, true);
+  select.value = pickedFolders.has(cwd) ? cwd : '';
+  try {
+    const { sessions } = await call('/api/runs'), known = new Map(), chosen = select.selectedOptions[0];
+    for (const s of sessions) if (s.cwd && !s.terminal?.only && !known.has(s.cwd) && !pickedFolders.has(s.cwd)) known.set(s.cwd, s.id);
+    if (select.options.length > 1 + pickedFolders.size) return; // another call was first
+    for (const [dir, id] of [...known].sort(([a], [b]) => a.localeCompare(b))) add(dir, id);
+    if (!chosen.value && known.has(cwd)) select.value = known.get(cwd);
+  } catch (e) { put($('#run-error'), `The list of folders could not be read. ${e.message}`); }
+  put(first, 'Choose a folder');
+}
+function startDialog(task = '', cwd = '') {
+  if (nameProblem() || result.errors.length) { goProblem(); return; }
+  const writes = agents().filter((s) => s.write), reads = agents().filter((s) => !s.write), one = (s) => h('b', null, s.id);
+  put($('#run-title'), `Run ${cur.name}`);
+  put($('#run-go'), isDirty(cur) ? 'Save and start' : 'Start run');
+  put($('#run-error'), '');
+  $('#run-task').value = task;
+  $('#may').className = `may${writes.length ? ' writes' : ''}`;
+  put($('#may p'), writes.length ? 'These steps may edit files in the folder, and do not ask first:' : 'No step may edit files.');
+  $('#may ul').replaceChildren(...writes.map((s) => h('li', null, one(s), ` · ${TOOL[s.tool]}`)), ...(writes.length && reads.length ? [h('li', null, `Only read: ${reads.map((s) => s.id).join(', ')}`)] : []));
+  listFolders(cwd);
+  $('#run-dialog').showModal();
+  $('#run-task').focus();
+}
+$('#run-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const button = $('#run-go'), chosen = $('#run-folder').selectedOptions[0], words = button.textContent;
+  if (button.disabled) return;
+  button.disabled = true;
+  put(button, 'Starting…');
+  put($('#run-error'), '');
+  try {
+    if (!await save()) throw new Error('The workflow could not be saved.');
+    const place = 'picked' in chosen.dataset ? { folder: chosen.value } : { session: chosen.value };
+    const { run } = await call('/api/workflow-run', { name: cur.was, task: $('#run-task').value, ...place });
+    $('#run-dialog').close();
+    go(() => { view = 'runs'; openRun = run; });
+    await poll();
+  } catch (err) { put($('#run-error'), `Not started. ${err.message}`); }
+  put(button, words);
+  button.disabled = false;
+};
+$('#run-pick').onclick = async () => {
+  const button = $('#run-pick'), words = button.textContent;
+  button.disabled = true;
+  put(button, 'Folder window is open…');
+  put($('#run-error'), '');
+  try {
+    const { folder } = await call('/api/pick-folder', {});
+    if (folder) { pickedFolders.add(folder); await listFolders(folder); }
+  } catch (e) { put($('#run-error'), `No folder chosen. ${e.message}`); }
+  put(button, words);
+  button.disabled = false;
+  button.focus();
+};
+
+/* ---------- Buttons ---------- */
+$('#adds').append(...Object.entries(NAMES).map(([k, v]) => h('button', { type: 'button', class: 'btn', test: `workflows-add-${k}`, onclick: () => add(k) }, icon('plus'), v)));
+$('#new').onclick = $('#empty-new').onclick = newFlow;
+$('#all').onclick = () => go(() => { view = 'all'; openRun = null; });
+for (const b of $$('#views button')) b.onclick = () => go(() => { view = b.dataset.view; });
+$('#name').oninput = () => { cur.name = $('#name').value; drawState(); };
+$('#problems').onclick = goProblem;
+$('#save').onclick = async () => { const { name } = cur; if (await save()) toast(`Saved “${name}”.`); };
+$('#start').onclick = () => startDialog();
+$('#delete').onclick = () => { put($('#delete-title'), `Delete “${cur.name || 'this workflow'}”?`); put($('#delete-error'), ''); $('#delete-dialog').showModal(); };
+$('#delete-go').onclick = deleteFlow;
+for (const b of $$('[data-close]')) b.onclick = () => b.closest('dialog').close();
+Dash.onKeys(panel, (key) => {
+  const canvas = view === 'edit' && cur && !cur.broken;
+  if (key === 'n') location.href = '/#new';
+  else if (canvas && key === 'f') { fit(); paint(); } else if (canvas && (key === '+' || key === '=')) zoom(1.25);
+  else if (canvas && key === '-') zoom(0.8);
+  else return false;
+});
+
+try {
+  const [{ flows: saved }, { runs: past }] = await Promise.all([call('/api/workflows'), call('/api/workflow-runs')]);
+  runs = past;
+  saved.forEach(addFlow);
+  loaded = true;
+  readAddress();
+  render();
+  history.replaceState(null, '', address());
+  put($('#status'), '');
+  poll();
+  skills = await call('/api/skills');
+  const select = picked && $('#inspect [data-field="skill"]');
+  if (select) fillSkills(select, picked);
+} catch (e) { put($('#status'), `Could not load${loaded ? ' the skills' : ''}: ${e.message} Reload the page.`); }
+</script>
+</body>
+</html>

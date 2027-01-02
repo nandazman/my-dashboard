@@ -13,7 +13,7 @@ use axum::{
     Extension, Json, Router,
     body::Body,
     extract::State,
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
@@ -33,6 +33,7 @@ const READ_TIME: Duration = Duration::from_secs(5);
 const CHANGE_TIME: Duration = Duration::from_secs(15);
 /// How long a device without an open terminal is listed after its last request.
 const RECENT_MS: f64 = 5.0 * 60.0 * 1000.0;
+const MISSING: &str = "Tailscale was not found on this computer.";
 
 /// The remote devices that came in, by address in the tailnet and login. Only in memory.
 #[derive(Default)]
@@ -96,13 +97,30 @@ impl Drop for OpenTerminal {
     }
 }
 
-/// Runs `tailscale`. An error holds what to tell the user.
-async fn run(args: &[&str], limit: Duration) -> Result<String, String> {
+/// Where the user turns serve on for the tailnet, from what `tailscale serve` says. No other address counts.
+fn enable_link(said: &str) -> Option<&str> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~/?=&%".contains(&b);
+    said.split_whitespace().find(|word| {
+        let rest = word.strip_prefix("https://login.tailscale.com/");
+        rest.is_some_and(|rest| !rest.is_empty() && rest.bytes().all(plain))
+    })
+}
+
+/// Runs `tailscale`. An error holds what to tell the user. `change` is for a command that changes something.
+async fn run(args: &[&str], change: bool) -> Result<String, String> {
+    let limit = if change { CHANGE_TIME } else { READ_TIME };
     // TAILSCALE_CMD, a JSON array, replaces the program in tests.
     let command = open_session::command_from("TAILSCALE_CMD").map_err(|e| e.to_string())?;
     let command = command.unwrap_or_else(|| vec!["tailscale".into()]);
-    let program = skills::program(&command[0])
-        .map_err(|_| "Tailscale was not found. Install it, then restart the server.")?;
+    let program = skills::program(&command[0]).ok();
+    // A server that started before Tailscale was installed still has the old PATH.
+    #[cfg(windows)]
+    let program = program.or_else(|| {
+        let at = std::path::PathBuf::from(std::env::var_os("ProgramFiles")?)
+            .join(r"Tailscale\tailscale.exe");
+        (command[0] == "tailscale" && at.is_file()).then_some(at)
+    });
+    let program = program.ok_or(MISSING)?;
     let mut process = Command::new(program);
     process
         .args(&command[1..])
@@ -120,20 +138,33 @@ async fn run(args: &[&str], limit: Duration) -> Result<String, String> {
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let ended = timeout(limit, async {
-        let read =
-            async { tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)) };
-        tokio::join!(child.wait(), read).0
+        let (mut more_out, mut more_err) = (true, true);
+        while more_out || more_err {
+            tokio::select! {
+                read = stdout.read_buf(&mut out), if more_out => more_out = read? > 0,
+                read = stderr.read_buf(&mut err), if more_err => more_err = read? > 0,
+            }
+            // It would wait for the user now. Only whole lines count, so that the link is not cut.
+            let asks = |said: &[u8]| {
+                let whole = said.iter().rposition(|b| *b == b'\n').unwrap_or(0);
+                enable_link(&String::from_utf8_lossy(&said[..whole])).is_some()
+            };
+            if change && (asks(&out) || asks(&err)) {
+                return Ok(None);
+            }
+        }
+        child.wait().await.map(Some)
     })
     .await;
     let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
     match ended {
-        Ok(Ok(status)) if status.success() => Ok(out.into_owned()),
-        Ok(Ok(_)) => Err(format!("Tailscale says: {}", err.trim())),
+        Ok(Ok(Some(status))) if status.success() => Ok(out.into_owned()),
+        Ok(Ok(Some(_))) => Err(format!("Tailscale says: {}", err.trim())),
+        Ok(Ok(None)) => Err(format!("{out}\n{err}")),
         Ok(Err(e)) => Err(failed(e)),
-        // It waits for the user when the tailnet has no HTTPS yet, and says where to turn that on.
         Err(_) => {
-            let said = out.trim();
-            Err(format!("Tailscale did not answer in time. {said}"))
+            let said = format!("{}\n{}", out.trim(), err.trim());
+            Err(format!("Tailscale did not answer in time. {}", said.trim()))
         }
     }
 }
@@ -188,24 +219,40 @@ impl Serve {
     }
 }
 
+/// Another computer of the same user in the tailnet.
+#[derive(Debug)]
+struct Computer {
+    host: String,
+    os: String,
+    online: bool,
+    ips: Vec<IpAddr>,
+}
+
 /// What `tailscale` said last.
 #[derive(Default)]
 struct Tail {
     /// Why it does not work now.
     problem: Option<String>,
+    /// `BackendState` of `tailscale status`.
+    state: String,
+    /// Where the user signs this computer in, while Tailscale waits for that.
+    sign_in: Option<String>,
+    /// The tailnet gives this computer a certificate: MagicDNS and HTTPS certificates are on.
+    certificate: bool,
     /// The name of this computer in the tailnet.
     host: Option<String>,
     user: Option<String>,
     /// The name and the system of each computer in the tailnet, this one too.
     machines: HashMap<IpAddr, (String, String)>,
+    computers: Vec<Computer>,
     serve: Serve,
 }
 
 impl Tail {
     async fn ask(port: u16) -> Self {
         let (status, serve) = tokio::join!(
-            run(&["status", "--json"], READ_TIME),
-            run(&["serve", "status", "--json"], READ_TIME)
+            run(&["status", "--json"], false),
+            run(&["serve", "status", "--json"], false)
         );
         let parse = |text: String| {
             let parsed = serde_json::from_str::<Value>(&text);
@@ -247,7 +294,13 @@ impl Tail {
             "Stopped" => Some("Tailscale is turned off.".into()),
             other => Some(format!("Tailscale is not ready: {other}.")),
         };
+        // A tagged computer belongs to the tailnet, not to a user.
+        let id = own["UserID"].as_u64();
+        let id = id.filter(|_| own["Tags"].as_array().is_none_or(Vec::is_empty));
+        let user = id.map(|id| &status["User"][id.to_string()]["LoginName"]);
+        let user = user.and_then(Value::as_str).unwrap_or("");
         let mut machines = HashMap::new();
+        let mut computers = Vec::new();
         let peers = status["Peer"]
             .as_object()
             .into_iter()
@@ -257,18 +310,43 @@ impl Tail {
             let name = name.split('.').next().filter(|name| !name.is_empty());
             let name = name.or(node["HostName"].as_str()).unwrap_or("");
             let os = js::string(&node["OS"], "");
-            for ip in node["TailscaleIPs"].as_array().into_iter().flatten() {
-                if let Some(ip) = ip.as_str().and_then(|ip| ip.parse().ok()) {
-                    machines.insert(ip, (name.to_string(), os.clone()));
-                }
+            let ips = node["TailscaleIPs"].as_array().into_iter().flatten();
+            let ips = ips.filter_map(|ip| ip.as_str()?.parse().ok());
+            let ips: Vec<IpAddr> = ips.collect();
+            for ip in &ips {
+                machines.insert(*ip, (name.to_string(), os.clone()));
+            }
+            // The dashboard does not run on a phone.
+            let phone = matches!(&*os, "iOS" | "android" | "tvOS");
+            if std::ptr::eq(node, own) || id.is_none() || node["UserID"].as_u64() != id || phone {
+                continue;
+            }
+            // Its name becomes a link, so it has to be one that could be saved here.
+            if let Some(Remote { host, .. }) = Remote::new(&dns(node), user) {
+                let online = node["Online"] == true;
+                computers.push(Computer {
+                    host,
+                    os,
+                    online,
+                    ips,
+                });
             }
         }
-        let user = &status["User"][&own["UserID"].to_string()]["LoginName"];
+        computers.sort_by(|a, b| (!a.online, &a.host).cmp(&(!b.online, &b.host)));
+        let sign_in = status["AuthURL"].as_str();
         Self {
             problem,
+            state: js::string(&status["BackendState"], ""),
+            sign_in: sign_in
+                .filter(|url| enable_link(url) == Some(*url))
+                .map(Into::into),
+            certificate: status["CertDomains"]
+                .as_array()
+                .is_some_and(|all| !all.is_empty()),
             host: Some(dns(own)).filter(|host| !host.is_empty()),
-            user: user.as_str().map(Into::into),
+            user: Some(user.to_string()).filter(|user| !user.is_empty()),
             machines,
+            computers,
             serve: Serve::default(),
         }
     }
@@ -282,7 +360,6 @@ pub struct Tailscale {
     token: String,
     port: u16,
     access: Arc<Access>,
-    remote: Option<Remote>,
     seen: Arc<Seen>,
     /// Held while `tailscale` runs, so that two changes cannot cross.
     last: tokio::sync::Mutex<Last>,
@@ -290,19 +367,12 @@ pub struct Tailscale {
 
 type App = Arc<Tailscale>;
 
-pub fn router(
-    token: String,
-    port: u16,
-    access: Arc<Access>,
-    remote: Option<Remote>,
-    seen: Arc<Seen>,
-) -> Router {
+pub fn router(token: String, port: u16, access: Arc<Access>, seen: Arc<Seen>) -> Router {
     let last = tokio::sync::Mutex::default();
     let app = Arc::new(Tailscale {
         token,
         port,
         access,
-        remote,
         seen,
         last,
     });
@@ -316,11 +386,25 @@ pub fn router(
 }
 
 async fn tailscale_page(State(app): State<App>, headers: HeaderMap) -> Response {
-    page(
+    let mut response = page(
         include_str!("../public/tailscale.html"),
         &app.token,
         &headers,
-    )
+    );
+    // The page asks the other computers of the user whether they answer.
+    let policy = response
+        .headers_mut()
+        .get_mut(header::CONTENT_SECURITY_POLICY);
+    if let Some(policy) = policy {
+        let wider = policy
+            .to_str()
+            .unwrap_or("")
+            .replace("connect-src 'self'", "connect-src 'self' https://*.ts.net");
+        if let Ok(wider) = HeaderValue::from_str(&wider) {
+            *policy = wider;
+        }
+    }
+    response
 }
 
 impl Tailscale {
@@ -385,15 +469,36 @@ async fn state(
         let here = me.as_ref() == Some(&device.id);
         json!({ "id": device.id, "made": js::iso(js::ms(made)), "about": about, "here": here })
     });
+    let from = address(&headers);
+    let computers = tail.computers.iter().map(|one| {
+        let here = from.is_some_and(|ip| one.ips.contains(&ip));
+        json!({ "host": one.host, "os": one.os, "online": one.online, "here": here })
+    });
+    let env = Remote::from_env();
+    let setting = app.access.remote();
+    // Whether it names this computer and the user who is signed in.
+    let own = Remote::new(
+        tail.host.as_deref().unwrap_or(""),
+        tail.user.as_deref().unwrap_or(""),
+    );
     Json(json!({
         "remote": proxied(&headers),
         "port": app.port,
         "problem": tail.problem,
+        "installed": tail.problem.as_deref() != Some(MISSING),
+        "state": tail.state,
+        // Who opens it chooses the account of this computer.
+        "signIn": tail.sign_in.as_ref().filter(|_| !proxied(&headers)),
+        "certificate": tail.certificate,
         "host": tail.host,
         "user": tail.user,
         "serve": { "on": tail.serve.on, "blocked": tail.serve.blocked },
-        "settingHost": app.remote.as_ref().map(|remote| &remote.host),
-        "connected": app.connected(&tail, &logins, address(&headers)),
+        "settingHost": setting.as_ref().map(|remote| &remote.host),
+        "settingRight": setting.is_some() && setting == own,
+        "settingFromEnv": !matches!(env, Ok(None)),
+        "settingProblem": env.err().map(|e| e.to_string()),
+        "computers": computers.collect::<Vec<_>>(),
+        "connected": app.connected(&tail, &logins, from),
         "devices": devices.collect::<Vec<_>>(),
     }))
     .into_response()
@@ -425,13 +530,31 @@ async fn post_serve(
         return answer((StatusCode::BAD_REQUEST, "Say on or off.".into()));
     };
     // On its own, so that a page that goes away does not stop it halfway.
-    match tokio::spawn(async move { set_serve(&app, on).await }).await {
-        Ok(Ok(message)) => answer((StatusCode::OK, message.into())),
+    let done = tokio::spawn(async move {
+        match on {
+            true => enable(&app).await,
+            false => disable(&app).await,
+        }
+    });
+    match done.await {
+        Ok(Ok(())) => {
+            let message = if on {
+                "Remote access is on."
+            } else {
+                "Remote access is off."
+            };
+            answer((StatusCode::OK, message.into()))
+        }
         Ok(Err(NotSet::Refused(refused))) => answer(refused),
         Ok(Err(NotSet::Denied(command))) => {
             let message = "Tailscale would not let the dashboard change serve.";
             let body = json!({ "message": message, "command": command });
             (StatusCode::FORBIDDEN, Json(body)).into_response()
+        }
+        Ok(Err(NotSet::NotEnabled(link))) => {
+            let message = "Serve is not enabled on your tailnet yet.";
+            let body = json!({ "message": message, "enable": link });
+            (StatusCode::CONFLICT, Json(body)).into_response()
         }
         Err(e) => answer((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
@@ -441,41 +564,95 @@ enum NotSet {
     Refused(Reply),
     /// The user has to run this command.
     Denied(String),
+    /// The user has to turn serve on for the tailnet at this address.
+    NotEnabled(String),
 }
 
-async fn set_serve(app: &Tailscale, on: bool) -> Result<&'static str, NotSet> {
-    let done = if on { "Serve is on." } else { "Serve is off." };
+fn conflict(why: &str) -> NotSet {
+    NotSet::Refused((StatusCode::CONFLICT, why.into()))
+}
+
+/// Lets the user of this computer in from the other devices in the tailnet.
+async fn enable(app: &Tailscale) -> Result<(), NotSet> {
     let mut last = app.last.lock().await;
-    // As it is now, so that nothing else on port 443 is replaced.
     let tail = app.renew(&mut last).await;
-    let conflict = |why: &str| Err(NotSet::Refused((StatusCode::CONFLICT, why.into())));
     if let Some(problem) = &tail.problem {
-        return conflict(problem);
+        return Err(conflict(problem));
+    }
+    let env = Remote::from_env().map_err(|e| conflict(&format!("In the environment, {e}.")))?;
+    let from_env = env.is_some();
+    let own = || Remote::new(tail.host.as_deref()?, tail.user.as_deref()?);
+    let Some(remote) = env.or_else(own) else {
+        return Err(conflict(
+            "Tailscale did not give a .ts.net name and a user for this computer. Turn on MagicDNS in the Tailscale admin console, and sign in as a user, not with a tag.",
+        ));
+    };
+    // Serve first: until the setting is there it lets nobody in, so a failure leaves nothing half open.
+    set_serve(app, &mut last, &tail, true).await?;
+    if from_env {
+        app.access.set_remote(Some(remote));
+        return Ok(());
+    }
+    app.access.save_remote(remote).map_err(|e| {
+        let why = format!("Could not save the setting: {e}");
+        NotSet::Refused((StatusCode::INTERNAL_SERVER_ERROR, why))
+    })
+}
+
+/// Lets only this computer in, whatever Tailscale does. Open requests and terminals of remote devices end.
+async fn disable(app: &Tailscale) -> Result<(), NotSet> {
+    // At once, and again after an enable that was still running.
+    let _ = app.access.forget_remote();
+    let mut last = app.last.lock().await;
+    let forgotten = app.access.forget_remote();
+    let tail = app.renew(&mut last).await;
+    let served = set_serve(app, &mut last, &tail, false).await;
+    forgotten.map_err(|e| {
+        let why = format!("The saved setting could not be deleted, so remote access can come back after a restart: {e}");
+        NotSet::Refused((StatusCode::INTERNAL_SERVER_ERROR, why))
+    })?;
+    served.map_err(|e| match e {
+        NotSet::Refused((status, why)) => {
+            let why = format!("Only this computer can open the dashboard now. {why}");
+            NotSet::Refused((status, why))
+        }
+        other => other,
+    })
+}
+
+/// `tail` is from just now, so that nothing else on port 443 is replaced.
+async fn set_serve(app: &Tailscale, last: &mut Last, tail: &Tail, on: bool) -> Result<(), NotSet> {
+    if let Some(problem) = &tail.problem {
+        return Err(conflict(problem));
     }
     if tail.serve.on == on {
-        return Ok(done);
+        return Ok(());
     }
     if let Some(why) = tail.serve.blocked {
-        return conflict(why);
+        return Err(conflict(why));
     }
     let port = app.port.to_string();
     let args: &[&str] = match on {
         true => &["serve", "--bg", &port],
         false => &["serve", "--https=443", "off"],
     };
-    let said = run(args, CHANGE_TIME).await;
-    if app.renew(&mut last).await.serve.on == on {
-        return Ok(done);
+    let said = run(args, true).await;
+    if app.renew(last).await.serve.on == on {
+        return Ok(());
     }
     let said = match said {
         Err(said) if said.to_ascii_lowercase().contains("access denied") => {
-            let sudo = if cfg!(windows) { "" } else { "sudo " };
-            return Err(NotSet::Denied(format!(
-                "{sudo}tailscale {}",
-                args.join(" ")
-            )));
+            return Err(NotSet::Denied(if cfg!(windows) {
+                format!("tailscale {}", args.join(" "))
+            } else {
+                // Once, and then the button works.
+                "sudo tailscale set --operator=$USER".into()
+            }));
         }
-        Err(said) => said,
+        Err(said) => match enable_link(&said) {
+            Some(link) => return Err(NotSet::NotEnabled(link.into())),
+            None => said,
+        },
         Ok(said) => format!("Tailscale did not change serve. {}", said.trim()),
     };
     Err(NotSet::Refused((StatusCode::INTERNAL_SERVER_ERROR, said)))
@@ -494,11 +671,11 @@ async fn post_link(
     if let Err(refused) = guarded(&app.token, method, &headers, body).await {
         return answer(refused);
     }
-    let Some(remote) = &app.remote else {
-        let message = "Remote access is off. Set the remote settings first, see Setup.";
+    let Some(remote) = app.access.remote() else {
+        let message = "Remote access is off. Turn it on first.";
         return answer((StatusCode::CONFLICT, message.into()));
     };
-    let link = match app.access.remote_link(remote) {
+    let link = match app.access.remote_link(&remote) {
         Ok(link) => link,
         Err(e) => return answer((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     };
@@ -618,9 +795,71 @@ mod tests {
             (name("100.64.0.3"), name("100.64.0.4")),
             (Some("bare"), None)
         );
+        assert!(!tail.certificate && tail.sign_in.is_none());
         // Signed out.
-        let tail = Tail::read(&json!({ "BackendState": "NeedsLogin", "Self": { "DNSName": "" } }));
+        let link = "https://login.tailscale.com/a/abc123";
+        let out = |url: &str| {
+            Tail::read(
+                &json!({ "BackendState": "NeedsLogin", "Self": { "DNSName": "" }, "AuthURL": url, "CertDomains": null }),
+            )
+        };
+        let tail = out(link);
         assert!(tail.problem.is_some() && tail.host.is_none() && tail.user.is_none());
+        assert_eq!(
+            (tail.sign_in.as_deref(), &*tail.state),
+            (Some(link), "NeedsLogin")
+        );
+        assert_eq!(out("https://evil.example/a/abc123").sign_in, None);
+        assert!(Tail::read(&json!({ "CertDomains": [HOST] })).certificate);
+    }
+
+    #[test]
+    fn lists_only_the_other_computers_of_the_same_user() {
+        let node = |name: &str, user: u64, os: &str, online: bool| json!({ "DNSName": format!("{name}."), "UserID": user, "OS": os, "Online": online, "TailscaleIPs": ["100.64.0.2"] });
+        let mut status = json!({
+            "BackendState": "Running",
+            "Self": node(HOST, 7, "windows", true),
+            "User": { "7": { "LoginName": "me@example.com" } },
+            "Peer": {
+                "a": node("away.tail1234.ts.net", 7, "macOS", false),
+                "b": node("laptop.tail1234.ts.net", 7, "linux", true),
+                "c": node("friend.tail1234.ts.net", 8, "linux", true),
+                "d": node("phone.tail1234.ts.net", 7, "iOS", true),
+                "e": node("evil.example/x.ts.net", 7, "linux", true),
+                "f": { "OS": "linux", "UserID": 7 },
+                "g": { "DNSName": "nobody.tail1234.ts.net.", "OS": "linux" },
+            },
+        });
+        let list = |status: &Value| -> Vec<(String, bool)> {
+            let computers = Tail::read(status).computers;
+            computers.into_iter().map(|c| (c.host, c.online)).collect()
+        };
+        let wanted = [
+            ("laptop.tail1234.ts.net".to_string(), true),
+            ("away.tail1234.ts.net".to_string(), false),
+        ];
+        assert_eq!(list(&status), wanted);
+        // All tagged computers share one user.
+        status["Self"]["Tags"] = json!(["tag:server"]);
+        assert!(list(&status).is_empty() && Tail::read(&status).user.is_none());
+    }
+
+    #[test]
+    fn takes_only_a_link_to_the_login_of_tailscale() {
+        let link = "https://login.tailscale.com/f/serve?node=nAbc1CNTRL";
+        let said =
+            format!("Serve is not enabled on your tailnet.\nTo enable, visit:\n\n\t{link}\n");
+        assert_eq!(enable_link(&said), Some(link));
+        for other in [
+            "https://login.tailscale.com/",
+            "http://login.tailscale.com/f/serve",
+            "https://login.tailscale.com.evil.example/f/serve",
+            "https://login.tailscale.com@evil.example/f",
+            "https://evil.example/https://login.tailscale.com/f",
+            "https://login.tailscale.com/f\"onclick=x",
+        ] {
+            assert_eq!(enable_link(other), None, "{other}");
+        }
     }
 
     #[test]

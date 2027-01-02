@@ -529,7 +529,95 @@ async fn the_panes_come_back_after_the_server_was_killed() {
     // And once more, from what the second server saved.
     saved(&server, &[&first, &claude]).await;
     server.restart(&env);
+    server.terminal = first.clone();
+    let runs = |path: &str| {
+        let answer = get(server.port, path, &server.cookie);
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<Value>(body).unwrap()
+    };
+    let ids = |body: &Value| {
+        let ids = body["sessions"].as_array().unwrap().iter();
+        let mut ids: Vec<_> = ids.map(|s| s["id"].as_str().unwrap().to_string()).collect();
+        ids.sort();
+        ids
+    };
+    // A page that opens gets the sessions of the panes, and does not wait for the others.
+    let early = runs("/api/runs?first");
+    assert_eq!(ids(&early), ["ended", &format!("terminal-{first}")]);
+    assert_eq!(
+        (&early["partial"], &early["viewed"]),
+        (&json!(true), &json!(false))
+    );
+    let roots = early["layout"]["tabs"].as_array().unwrap().iter();
+    assert!(roots.map(|tab| &tab["root"]).eq(&back));
+    // The desktop app asks without that, and always gets all.
+    let all = runs("/api/runs");
+    assert!(ids(&all).contains(&"here".into()));
+    assert!(all.get("partial").is_none() && all.get("viewed").is_none());
     assert_eq!(tabs(&server), back);
+    server.attach().await;
+    let late = runs("/api/runs?first");
+    assert_eq!(ids(&late), ids(&all));
+    assert_eq!(
+        (&late["partial"], &late["viewed"]),
+        (&json!(false), &json!(true))
+    );
+}
+
+/// The steps of flows/run.mjs, from the summary that it writes in the folder of the dashboard.
+#[tokio::test]
+async fn the_steps_of_a_flow_run_are_sub_agents_of_its_parent() {
+    let server = Server::start_as(Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs")), None);
+    let logs = server.home.join(".claude/projects/proj");
+    let line = json!({ "type": "user", "cwd": server.home, "timestamp": "2026-01-01T00:00:00.000Z", "message": { "content": "step" } });
+    for id in ["kid", "orphan"] {
+        fs::write(logs.join(format!("{id}.jsonl")), line.to_string()).unwrap();
+    }
+    let data = if cfg!(windows) { "" } else { ".local/state" };
+    let runs = server.home.join(data).join("agent-dashboard/flows");
+    let write = |run: &str, parent: &str, child: &str| {
+        let calls = runs.join(run).join("calls");
+        fs::create_dir_all(&calls).unwrap();
+        fs::write(calls.join("01-plan.prompt.txt"), "the prompt").unwrap();
+        fs::write(calls.join("01-plan.output.txt"), "the report").unwrap();
+        let summary = json!({ "parentSessionId": parent, "finished": null, "calls": [
+            { "call": "01-plan", "tool": "claude", "model": "haiku", "status": "running", "sessionId": child, "started": 1.0e12 },
+            { "call": "../../x", "tool": "claude", "status": "ok" },
+        ] });
+        let file = runs.join(run).join("summary.json");
+        fs::write(file, summary.to_string()).unwrap();
+    };
+    write("r1", "here", "kid");
+    write("r2", "nobody", "orphan");
+    let read = |path: &str| {
+        let answer = get(server.port, path, &server.cookie);
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<Value>(body).unwrap()
+    };
+    let body = read("/api/runs");
+    let mut ids: Vec<_> = body["sessions"].as_array().unwrap().iter().collect();
+    ids.sort_by_key(|s| s["id"].as_str());
+    assert_eq!(
+        ids.iter().map(|s| &s["id"]).collect::<Vec<_>>(),
+        ["here", "orphan"]
+    );
+    let agents = ids[0]["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(
+        (&agents[0]["id"], &agents[0]["description"]),
+        (&json!("flow-r1-01-plan"), &json!("plan · claude · running"))
+    );
+    assert_eq!(
+        (&ids[0]["status"], &agents[0]["status"]),
+        (&json!("active"), &json!("running"))
+    );
+    let run = read("/api/run?session=here&id=flow-r1-01-plan");
+    assert_eq!(
+        (&run["prompt"], &run["report"]),
+        (&json!("the prompt"), &json!("the report"))
+    );
+    let history = read("/api/history?session=here&agent=flow-r1-01-plan");
+    assert!(history["steps"].is_array(), "{history}");
 }
 
 /// Silent clients keep their place only until the second ping.
@@ -1024,6 +1112,83 @@ async fn dash_ends_its_shell_only_when_the_session_is_closed_in_the_page() {
     }
 }
 
+/// As when `claude` is typed in a shell of the dashboard, and its function in the profile starts dash.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_agent_typed_in_a_shell_has_its_pane_until_it_ends() {
+    let mut server = Server::start_as(Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs")), None);
+    let id = "0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee";
+    let (shell, other) = (
+        server.open_tool("shell").unwrap(),
+        server.open_tool("shell").unwrap(),
+    );
+    let pane = json!({ "id": "1", "terminal": shell });
+    let layout = json!({ "rev": 0, "tabs": [{ "id": "t", "name": "x", "root": pane }] });
+    assert_eq!(server.post("/api/layout", layout).0, 200);
+    let start = format!(
+        "set PORT={}& \"{}\" codex resume {id}",
+        server.port,
+        env!("CARGO_BIN_EXE_dash")
+    );
+    // The terminals in the list, without the other shell.
+    let listed = |server: &Server| {
+        let rows = server.sessions().into_iter();
+        let terminals = rows.map(|mut s| s["terminal"].take());
+        let mut terminals = terminals.filter(|t| t["id"].is_string() && t["id"] != *other);
+        let first = terminals.next().unwrap();
+        assert_eq!(terminals.next(), None);
+        first
+    };
+    server.terminal = shell.clone();
+    let mut outer = server.attach().await;
+    for closed in [false, true] {
+        assert_eq!(listed(&server)["id"], *shell);
+        send_line(&mut outer, &start).await;
+        read_text(&mut outer, "agent").await;
+        // One entry for both, in the pane of the shell. The page sets the size.
+        let agent = listed(&server);
+        assert_eq!(
+            [&agent["tool"], &agent["shell"], &agent["dash"]],
+            [&json!("codex"), &json!(shell), &json!(false)]
+        );
+        assert_eq!(tabs(&server), [pane.clone()]);
+        let agent = agent["id"].as_str().unwrap().to_string();
+        server.terminal = agent.clone();
+        let mut page = server.attach().await;
+        let cols = if closed { 91 } else { 77 };
+        resize(&mut page, cols, 20).await;
+        read_text(&mut outer, &format!("size {cols} 20")).await;
+        send_line(&mut page, "mode con").await;
+        read_until(&mut page, &format!(" {cols}")).await;
+        if closed {
+            assert_eq!(server.close(&agent), 200);
+        } else {
+            send_line(&mut page, "exit").await;
+        }
+        read_text(&mut page, "exit 0").await;
+        assert_eq!(listed(&server)["id"], *shell);
+        // The shell still runs, also after the button in the page.
+        read_until(&mut outer, "\u{1b}[?25h\u{1b}[0m").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        send_line(&mut outer, "echo ba^ck").await;
+        read_until(&mut outer, "back").await;
+    }
+
+    send_line(&mut outer, &start).await;
+    read_text(&mut outer, "agent").await;
+    let agent = listed(&server)["id"].as_str().unwrap().to_string();
+    saved(&server, &[&shell, &other, &agent]).await;
+    server.restart(&[]);
+    let again = listed(&server);
+    assert_eq!(
+        [&again["id"], &again["shell"]],
+        [&json!(agent), &json!(shell)]
+    );
+    assert_eq!(tabs(&server), [pane]);
+    assert_eq!(server.close(&agent), 200);
+    assert_eq!(listed(&server)["id"], *shell);
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn dash_runs_the_program_itself_without_a_server() {
@@ -1345,6 +1510,7 @@ impl FakeTailscale {
             @if \"%1\"==\"status\" (type status.json & exit /b 0)\r\n\
             @if \"%2\"==\"status\" (type serve.json & exit /b 0)\r\n\
             @echo %*>>calls\r\n\
+            @if exist ask.txt (type ask.txt & ping -n 60 127.0.0.1 >nul)\r\n\
             @if exist denied (echo Access denied: serve config denied 1>&2 & exit /b 1)\r\n\
             @if \"%2\"==\"--bg\" (copy /y on.json serve.json >nul) else (copy /y off.json serve.json >nul)\r\n",
         );
@@ -1357,6 +1523,7 @@ impl FakeTailscale {
             if [ \"$1\" = status ]; then exec cat status.json; fi\n\
             if [ \"$2\" = status ]; then exec cat serve.json; fi\n\
             echo \"$*\" >> calls\n\
+            if [ -e ask.txt ]; then cat ask.txt; exec sleep 60; fi\n\
             if [ -e denied ]; then echo 'Access denied: serve config denied' >&2; exit 1; fi\n\
             if [ \"$2\" = --bg ]; then cp on.json serve.json; else cp off.json serve.json; fi\n",
         );
@@ -1370,7 +1537,10 @@ impl FakeTailscale {
             "BackendState": "Running",
             "Self": { "DNSName": format!("{HOST}."), "OS": "windows", "UserID": 7, "TailscaleIPs": ["100.64.0.1"] },
             "User": { "7": { "LoginName": USER } },
-            "Peer": { "a": { "DNSName": "phone.tail1234.ts.net.", "OS": "iOS", "TailscaleIPs": ["100.64.0.2"] } },
+            "Peer": {
+                "a": { "DNSName": "phone.tail1234.ts.net.", "OS": "iOS", "TailscaleIPs": ["100.64.0.2"] },
+                "b": { "DNSName": "laptop.tail1234.ts.net.", "OS": "linux", "UserID": 7, "Online": true, "TailscaleIPs": ["100.64.0.3"] },
+            },
         });
         fake.write("status.json", &status.to_string());
         (fake, json!(command).to_string())
@@ -1394,8 +1564,12 @@ fn serving(port: u16) -> String {
 
 /// The server with a fake `tailscale`, and with the token of the Tailscale page in place of the other one.
 fn start_tailscale(name: &str) -> (Server, FakeTailscale) {
+    start_tailscale_with(name, &REMOTE)
+}
+
+fn start_tailscale_with(name: &str, env: &[(&str, &str)]) -> (Server, FakeTailscale) {
     let (fake, command) = FakeTailscale::new(name);
-    let env = [REMOTE[0], REMOTE[1], ("TAILSCALE_CMD", &*command)];
+    let env = [env, &[("TAILSCALE_CMD", &*command)]].concat();
     let program = Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs"));
     let mut server = Server::start_with(program, None, &env);
     fake.write("on.json", &serving(server.port));
@@ -1435,8 +1609,11 @@ fn turns_serve_on_and_off_but_leaves_other_uses_alone() {
 
     fake.write("denied", "");
     let (status, body) = serve(false);
-    let sudo = if cfg!(windows) { "" } else { "sudo " };
-    let command = format!("{sudo}tailscale serve --https=443 off");
+    let command = if cfg!(windows) {
+        "tailscale serve --https=443 off"
+    } else {
+        "sudo tailscale set --operator=$USER"
+    };
     assert_eq!((status, &body["command"]), (403, &json!(command)), "{body}");
     fs::remove_file(fake.0.join("denied")).unwrap();
     assert_eq!(serve(false).0, 200);
@@ -1457,6 +1634,131 @@ fn turns_serve_on_and_off_but_leaves_other_uses_alone() {
     assert_eq!(fake.calls().len(), 3);
 }
 
+#[tokio::test]
+async fn remote_access_turns_on_and_off_without_a_restart() {
+    let (mut server, fake) = start_tailscale_with("access", &[]);
+    let (port, page) = (server.port, format!("https://{HOST}"));
+    let sessions = get(port, "/", &server.cookie);
+    let (_, sessions) = sessions
+        .split_once("name=\"open-token\" content=\"")
+        .unwrap();
+    let state = || body_of(&get(port, "/api/tailscale", &server.cookie));
+    let set = |body: Value| server.post("/api/tailscale/serve", body);
+    let saved = |server: &Server| {
+        let folder = if cfg!(windows) {
+            "agent-dashboard"
+        } else {
+            ".local/state/agent-dashboard"
+        };
+        server.home.join(folder).join("remote-access.json")
+    };
+    let visit = |cookie: &str| remote_get(&server, "/", &served(HOST, Some(USER), cookie)).0;
+    assert_eq!(visit(""), 403);
+    assert_eq!(server.post("/api/tailscale/link", json!({})).0, 409);
+
+    // The tailnet does not have serve yet: the link comes at once, and nothing is let in.
+    let link = "https://login.tailscale.com/f/serve?node=nAbc1CNTRL";
+    fake.write(
+        "ask.txt",
+        &format!(
+            "Serve is not enabled on your tailnet.\r\nTo enable, visit:\r\n\r\n         {link}\r\n"
+        ),
+    );
+    let (status, answer) = set(json!({ "on": true }));
+    assert_eq!((status, &answer["enable"]), (409, &json!(link)), "{answer}");
+    assert!(visit("") == 403 && !saved(&server).exists());
+    fs::remove_file(fake.0.join("ask.txt")).unwrap();
+
+    // The name and the user come from Tailscale, whatever the request says.
+    let (status, answer) =
+        set(json!({ "on": true, "host": "x.ts.net", "user": "you@example.com" }));
+    assert_eq!(status, 200, "{answer}");
+    let now = state();
+    assert_eq!(
+        (
+            &now["settingHost"],
+            &now["settingRight"],
+            &now["settingFromEnv"]
+        ),
+        (&json!(HOST), &json!(true), &json!(false)),
+        "{now}"
+    );
+    assert_eq!(
+        now["computers"],
+        json!([{ "host": "laptop.tail1234.ts.net", "os": "linux", "online": true, "here": false }])
+    );
+    let new_device = || {
+        let (_, answer) = server.post("/api/tailscale/link", json!({}));
+        let path = answer["link"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&page)
+            .unwrap()
+            .to_string();
+        let (status, answer) = remote_get(&server, &path, &served(HOST, Some(USER), ""));
+        assert_eq!(status, 302, "{answer}");
+        let (_, cookie) = answer.split_once("set-cookie: ").unwrap();
+        cookie.split(';').next().unwrap().to_string()
+    };
+    let phone = new_device();
+    assert_eq!(visit(&phone), 200);
+    assert_eq!(
+        remote_get(&server, "/", &served(HOST, Some("you@example.com"), &phone)).0,
+        403
+    );
+
+    // Off ends an open terminal, even when Tailscale refuses to turn serve off.
+    let page_token = std::mem::replace(&mut server.token, sessions[..64].into());
+    let mut socket = remote_socket(&server, &phone, &page).await.unwrap();
+    server.token = page_token;
+    fake.write("denied", "");
+    assert_eq!(
+        server
+            .post("/api/tailscale/serve", json!({ "on": false }))
+            .0,
+        403
+    );
+    let cut = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+    assert!(cut.await.is_ok(), "the terminal is still open");
+    let visit = |server: &Server| remote_get(server, "/", &served(HOST, Some(USER), &phone)).0;
+    assert!(visit(&server) == 403 && !saved(&server).exists());
+    fs::remove_file(fake.0.join("denied")).unwrap();
+    assert_eq!(
+        server
+            .post("/api/tailscale/serve", json!({ "on": false }))
+            .0,
+        200
+    );
+
+    // The device is still logged in when it is on again, also after a restart. A damaged file lets nobody in.
+    assert_eq!(
+        server.post("/api/tailscale/serve", json!({ "on": true })).0,
+        200
+    );
+    server.restart(&[]);
+    assert_eq!(visit(&server), 200);
+    // The environment wins, and half of it is off.
+    server.restart(&[
+        ("AGENT_DASHBOARD_REMOTE_HOST", "other.tail1234.ts.net"),
+        REMOTE[1],
+    ]);
+    assert_eq!(visit(&server), 403);
+    server.restart(&[REMOTE[0]]);
+    assert_eq!(visit(&server), 403);
+    for broken in [
+        "",
+        "{",
+        r#"{"host":"pc.tail1234.ts.net","user":""}"#,
+        r#"{"host":"pc.example.com","user":"me@example.com"}"#,
+    ] {
+        fs::write(saved(&server), broken).unwrap();
+        server.restart(&[]);
+        assert_eq!(visit(&server), 403, "{broken}");
+    }
+}
+
 #[test]
 fn a_hung_or_missing_tailscale_does_not_hold_the_server_up() {
     let (server, fake) = start_tailscale("slow");
@@ -1471,10 +1773,13 @@ fn a_hung_or_missing_tailscale_does_not_hold_the_server_up() {
     assert!(problem.contains("did not answer in time"), "{problem}");
 
     let program = Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs"));
-    let missing = Server::start_with(program, None, &[]);
+    // Named, so that the real one of this PC is not looked for where its installer puts it.
+    let none = [("TAILSCALE_CMD", r#"["no-such-tailscale"]"#)];
+    let missing = Server::start_with(program, None, &none);
     let answer = body_of(&get(missing.port, "/api/tailscale", &missing.cookie));
     let problem = answer["problem"].as_str().unwrap();
     assert!(problem.contains("not found"), "{problem}");
+    assert_eq!(answer["installed"], false, "{answer}");
 }
 
 #[tokio::test]

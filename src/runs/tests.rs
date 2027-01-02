@@ -152,6 +152,23 @@ fn reads_sessions_agents_and_reports_from_the_logs() {
 }
 
 #[test]
+fn a_scan_for_some_sessions_gives_them_as_a_full_one_does() {
+    let temp = Temp::new();
+    let at = "2026-01-01T00:00:00.000Z";
+    temp.log("a.jsonl", &[user(at, "first")]);
+    temp.log("b.jsonl", &[user(at, "second")]);
+    temp.log("c.jsonl", &[user(at, "third")]);
+    temp.log("b/subagents/agent-x.jsonl", &[user(at, "go")]);
+    temp.log("c/subagents/agent-x.jsonl", &[user(at, "go")]);
+    let now = js::now();
+    let mut some = Scanner::only(["b".into(), "gone".into()].into());
+    let some = some.scan(&temp.0, now, &Live::new());
+    let all = temp.scan(now);
+    assert_eq!((some.sessions.len(), all.sessions.len()), (1, 3));
+    assert_eq!(json!(some.sessions[0]), json!(by_id(&all)["b"]));
+}
+
+#[test]
 fn marks_questions_without_an_answer_as_waiting() {
     let temp = Temp::new();
     let now = js::parse_iso("2026-01-02T00:00:00.000Z");

@@ -252,37 +252,13 @@ A link works once, for 10 minutes. After that the browser stays logged in. Do no
 
 This is off until you set it up. A device that is logged in can start terminals, so it can do everything that you can do on this PC. Three things must be right: the device is in your tailnet under your own Tailscale login, it uses the name of this PC, and it was logged in with a link that you made on this PC. The server still listens on `127.0.0.1` only.
 
-Steps 2 to 6 and the commands after them are for Windows. On Linux, use [the commands below](#tailscale-on-linux) in their place.
-
 1. Install Tailscale on this PC (see [Requirements](#requirements)) and the [app](https://tailscale.com/download) on the phone, with the same login. In the [admin console](https://login.tailscale.com/admin/dns), turn on MagicDNS and HTTPS certificates. The certificate makes the name of this PC visible in a public log.
-2. Get the name of this PC and your login. The name ends in `.ts.net`. The login is on the line `Name` below `User`.
+2. In a browser on this PC, open the **Tailscale** page of the dashboard and choose **Enable remote access**. It takes the name of this PC and your login from Tailscale, saves them, and lets Tailscale pass requests on to the server (`tailscale serve`). Nothing needs a restart, and it stays on after one.
+   - If Serve is not enabled on your tailnet, the page shows a button that opens the right page of Tailscale. Enable it there, then choose **Try again**.
+   - On Linux, Tailscale can refuse the button. Run `sudo tailscale set --operator=$USER` once, then choose **Try again**.
+3. Choose **New login link** and scan the QR code with the phone, or open the link there. It works once, for 10 minutes. Send it only to yourself.
 
-   ```powershell
-   tailscale status --json | ConvertFrom-Json | ForEach-Object { $_.Self.DNSName }
-   tailscale whois (tailscale ip -4)
-   ```
-
-3. Save both, with your own values:
-
-   ```powershell
-   setx AGENT_DASHBOARD_REMOTE_HOST my-pc.tail1234.ts.net
-   setx AGENT_DASHBOARD_REMOTE_USER me@example.com
-   ```
-
-4. Quit the app, stop the server (this ends its sessions, see [Stop](#stop)), and start the app from a new PowerShell, so that both see the settings. `restart.ps1` in a new PowerShell does all three, and builds first. You do this once: later starts have the settings. After the restart, **Resume in terminal** continues a session.
-5. Let Tailscale pass requests on to the server. This stays on after a restart of the PC.
-
-   ```powershell
-   tailscale serve --bg 4890
-   ```
-
-6. Make a login link and open it on the phone. It works once, for 10 minutes. Send it only to yourself.
-
-   ```powershell
-   & "$HOME\my-dashboard\target\release\agent-dashboard-rs.exe" --remote-link
-   ```
-
-The **Tailscale** page of the dashboard does steps 5 and 6 with a button, checks the setup, and shows which devices are connected and logged in. You can revoke a device there. Turning serve on or off and making a login link work only in a browser on this PC, not from a remote device. The dashboard never turns serve on by itself, and does not change port 443 if Tailscale already serves something else there. On Linux, Tailscale can refuse the button: then the page shows the `sudo` command to run.
+The page has two views. **Host** is for the PC that runs the server, and **Join** lists the steps for the laptop or phone that connects. **Host** shows the steps above as numbered steps, marks the ones that are done, and shows which devices are connected and logged in. You can revoke a device there. Turning remote access on or off and making a login link work only in a browser on this PC, not from a remote device. The dashboard never turns remote access on by itself, and does not change port 443 if Tailscale already serves something else there.
 
 Every page shows the name of the computer it comes from, also in the title of the browser tab, and `remote` if you opened it from another device.
 
@@ -297,13 +273,7 @@ List the devices that are logged in, and revoke one by the ID at the start of it
 
 If you lose a phone, revoke it and also remove it in the Tailscale admin console. If somebody else used it while it was logged in, revoking is not enough: treat this PC as if they had sat at it.
 
-To turn all of this off, run these lines, then restart the app and the server as in step 4.
-
-```powershell
-tailscale serve --https=443 off
-[Environment]::SetEnvironmentVariable("AGENT_DASHBOARD_REMOTE_HOST", $null, "User")
-[Environment]::SetEnvironmentVariable("AGENT_DASHBOARD_REMOTE_USER", $null, "User")
-```
+To turn all of this off, choose **Turn off** on the Tailscale page. Other devices are cut off at once, also their open terminals.
 
 ### Open it from another computer
 
@@ -317,53 +287,25 @@ The other computer, for example a laptop, needs only Tailscale and a browser. It
    sudo tailscale up
    ```
 
-2. On the PC that runs the server, make a login link with `--remote-link`, as in step 6.
+2. On the PC that runs the server, choose **New login link** on the Tailscale page.
 3. Open that link in the browser of the other computer within 10 minutes. After that, open `https://` and the name of the PC, with no link.
 
 The tabs, panes and terminals are the same on every device. Each device chooses which tab it shows. A terminal that two devices show has one size: that of the last one that typed or resized.
 
-To reach the dashboard of the laptop as well, run a server on the laptop and set it up the same way. It has its own name, links and tabs.
+To reach the dashboard of the laptop as well, run a server on the laptop and enable remote access there the same way. It has its own name, links and tabs. **Your computers** on the Tailscale page lists your other computers in the tailnet, with a link to open each. It says whether something answers at that address, not whether that is a dashboard.
 
-### Tailscale on Linux
+### Without the page
 
-Get the name of this PC (the first `DNSName`, without the dot at the end) and your login:
+The commands work in a terminal too. `--remote-link` prints a login link while remote access is on.
 
-```sh
-tailscale status --json | grep -m1 DNSName
-tailscale whois $(tailscale ip -4)
-```
-
-Save both, with your own values. In fish, the default shell of CachyOS:
-
-```fish
-set -Ux AGENT_DASHBOARD_REMOTE_HOST my-pc.tail1234.ts.net
-set -Ux AGENT_DASHBOARD_REMOTE_USER me@example.com
-```
-
-In bash, add these lines to `~/.bashrc`, then open a new terminal:
+These two environment variables win over what the page saved. Set both before the server starts, or neither: with only one, or a wrong name, only this PC gets in.
 
 ```sh
-export AGENT_DASHBOARD_REMOTE_HOST=my-pc.tail1234.ts.net
-export AGENT_DASHBOARD_REMOTE_USER=me@example.com
+AGENT_DASHBOARD_REMOTE_HOST=my-pc.tail1234.ts.net   # the name of this PC in the tailnet
+AGENT_DASHBOARD_REMOTE_USER=me@example.com          # your Tailscale login
 ```
 
-Stop a server that already runs (this ends its sessions), then start it from the repository root and let Tailscale pass requests on to it:
-
-```sh
-./run-linux.sh
-# in a second terminal:
-sudo tailscale serve --bg 4890
-./target/debug/agent-dashboard-rs --remote-link
-```
-
-`--remote-link` needs the two settings too. To list and revoke devices:
-
-```sh
-./target/debug/agent-dashboard-rs --remote-devices
-./target/debug/agent-dashboard-rs --remote-revoke ID
-```
-
-The logins of the devices are files in `~/.local/state/agent-dashboard/remote-devices`. To turn all of this off, run `sudo tailscale serve --https=443 off`, remove the two settings (fish: `set -e` with each name) and restart the server.
+With them, **Turn off** lasts until the next start of the server, but it also turns serve off, and that stays off. To remove them on Windows, use `[Environment]::SetEnvironmentVariable("AGENT_DASHBOARD_REMOTE_HOST", $null, "User")`, and the same for the other one.
 
 ## Stop
 
@@ -437,7 +379,7 @@ Before you use `dash` or `--link` in a terminal, run `$env:PORT = 4891` in it.
 
 - It reads the logs of Claude Code in `%USERPROFILE%\.claude` and the database of opencode in `%USERPROFILE%\.local\share\opencode`. These hold your prompts, answers and file paths.
 - In the database of opencode it changes one thing: it removes the marks for unfinished work of the sessions that it runs, see [Sessions in the app](#sessions-in-the-app).
-- It keeps the login secret in `%LOCALAPPDATA%\agent-dashboard`, which only your Windows user can read, and one file for each phone login in its folder `remote-devices`. On Linux that folder is `~/.local/state/agent-dashboard`. The app keeps its settings and browser data in `%LOCALAPPDATA%\local.agent-dashboard.desktop`.
+- It keeps the login secret in `%LOCALAPPDATA%\agent-dashboard`, which only your Windows user can read, and one file for each phone login in its folder `remote-devices`, and who may come in through Tailscale in `remote-access.json`. On Linux that folder is `~/.local/state/agent-dashboard`. The app keeps its settings and browser data in `%LOCALAPPDATA%\local.agent-dashboard.desktop`.
 - A browser needs a login link, also on this PC.
 
 ## License
@@ -495,6 +437,8 @@ The server started like this stops with Ctrl+C. Keep `conpty.dll` and `OpenConso
 The program runs in your terminal as usual, but the server owns it: the dashboard can type too, and closing the tab leaves it running. It gets your folder, environment and arguments. If the server does not run, or input or output is not a terminal (as in `claude -p "..." | more`), dash runs the program directly.
 
 "Close session" in the dashboard also ends the shell that you typed `dash` in, with code 0, so its tab closes with everything that runs in it. Nothing else does that: not the end of the program, nor of the server. It works for PowerShell, cmd and bash that wait for commands. If a script or a `.cmd` file started dash, the tab stays open and dash says so.
+
+In a shell of the dashboard, the session takes the pane of that shell, and the shell comes back when the session ends or is closed. After a restart of the server, both come back.
 
 To use it under the usual names, add the two functions of [step 6](#6-start-your-first-session) to your PowerShell profile. `claude.exe` still starts the original. With another port, set `PORT` for dash too. dash proves that it can read the login secret, and checks that the server can as well, before it sends anything.
 

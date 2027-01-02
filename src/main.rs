@@ -12,6 +12,7 @@ mod codex_refs;
 #[cfg(windows)]
 mod conpty;
 mod files;
+mod flows;
 mod hidden;
 mod history;
 #[cfg(windows)]
@@ -32,6 +33,7 @@ mod stop;
 mod tailscale;
 mod terminals;
 mod web;
+mod workflows;
 
 use std::{
     io::{self, Write},
@@ -68,7 +70,7 @@ fn main() -> Result<(), Error> {
             Ok(())
         }
         ["--remote-link"] => {
-            let remote = Remote::from_env()?.ok_or("Remote access is off, see README.md.")?;
+            let remote = Remote::load()?.ok_or("Remote access is off. Turn it on in the Tailscale page of the dashboard.")?;
             println!("{}", Access::load(port()?)?.remote_link(&remote)?);
             Ok(())
         }
@@ -133,25 +135,20 @@ For a new link: agent-dashboard-rs --link",
         access.link()?
     );
 
-    let remote = Remote::from_env().unwrap_or_else(|e| {
+    access.set_remote(Remote::load().unwrap_or_else(|e| {
         let _ = writeln!(io::stderr(), "Remote access is off: {e}.");
         None
-    });
+    }));
     let (sessions, router) = web::router(token, terminals.clone());
     let seen = Arc::new(tailscale::Seen::default());
     let own = new_token()?;
-    let tailscale = tailscale::router(own, port, access.clone(), remote.clone(), seen.clone());
+    let tailscale = tailscale::router(own, port, access.clone(), seen.clone());
     let router = router
         .merge(tailscale)
         .merge(skills::router())
         .merge(terminals::router(terminals.clone()))
         .layer(middleware::from_fn_with_state(
-            Arc::new(web::Gate {
-                port,
-                access,
-                remote,
-                seen,
-            }),
+            Arc::new(web::Gate { port, access, seen }),
             web::guard,
         ));
     tokio::select! {

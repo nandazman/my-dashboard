@@ -1,0 +1,18 @@
+{
+  "steps": [
+    { "id": "plan", "tool": "claude", "prompt": "Write a short implementation plan for this task. Do not change files.\n\nTask: {input}" },
+    { "id": "build", "tool": "opencode", "write": true, "prompt": "Implement this plan.\n\nTask: {input}\n\nPlan:\n{plan}" },
+    {
+      "loop": {
+        "max": 2,
+        "until": "review.pass",
+        "steps": [
+          { "id": "review", "tool": "opencode", "verdict": true, "prompt": "Review the files in the working directory against this task. Pass only if it is done and correct.\n\nTask: {input}\n\nPlan:\n{plan}" },
+          { "if": "!review.pass", "then": [
+            { "id": "fix", "tool": "opencode", "write": true, "prompt": "Fix these review findings.\n\nTask: {input}\n\nFindings: {review.issues}" }
+          ] }
+        ]
+      }
+    }
+  ]
+}
