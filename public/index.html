@@ -9,7 +9,19 @@
   /* Colours, sidebar, side panel and canvas are in nav.js; the inside of an open session is in draw.js. */
   #body > .host { margin: 0 0 1rem 1rem; }
   .rows:not([hidden]) ~ .rows { margin-top: 1.25rem; }
-  #group-by { width: fit-content; margin: 0 0 1rem 1rem; }
+  .headline { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 1rem; min-height: 2.15rem; margin: 0 0 1rem 1rem; }
+  #reading { flex: 1 1 9rem; display: flex; align-items: center; gap: 0.5rem; min-width: 0; color: var(--muted); }
+  #reading p { min-width: 0; overflow-wrap: anywhere; }
+  #reading .slot:empty { display: none; }
+  #reading.bad { color: var(--warn); } #reading.bad p { font-weight: 600; }
+  /* As high as a row, so that the real ones take their places. */
+  .ghosts li { display: grid; grid-template-columns: 1rem minmax(0, 1fr); column-gap: 0.8rem; padding: calc(0.55rem + 1px) calc(1rem + 1px); }
+  .ghosts li > i { margin: 0.39rem 0; }
+  .ghosts li > :first-child { height: 1rem; margin: 0.25rem 0; border-radius: 99px; }
+  .ghosts li > :last-child { grid-column: 2; height: 0.6rem; margin: 0.3975rem 0; opacity: 0.7; }
+  #ghosts.few > :nth-child(n + 5) { display: none; }
+  #tabbed:not(:empty) + #ghosts { margin-top: 1.25rem; }
+  #none { padding: 0.3rem 1rem; } #none .btn { margin-top: 0.8rem; }
   #tabbed h2 { margin: 0 1rem 0.4rem; color: var(--muted); font-size: 0.93rem; font-weight: 600; }
   #tabbed .rows { margin-top: 0; }
   #tabbed .rows + h2 { margin-top: 1.25rem; }
@@ -77,18 +89,30 @@
 <script nonce="{{NONCE}}" src="/nav.js"></script>
 <main id="body" class="page scroll" tabindex="-1">
   <h1 class="sr">Sessions</h1>{{HOST_BADGE}}
-  <div class="toggle" id="group-by" role="group" aria-label="Group sessions">
-    <button type="button" data-by="status" data-test-id="runs-group-by-status">By status</button>
-    <button type="button" data-by="tab" data-test-id="runs-group-by-tab">By tab</button>
+  <div class="headline">
+    <div class="toggle" id="group-by" role="group" aria-label="Group sessions">
+      <button type="button" data-by="status" data-test-id="runs-group-by-status">By status</button>
+      <button type="button" data-by="tab" data-test-id="runs-group-by-tab">By tab</button>
+    </div>
+    <div id="reading"><span class="slot"></span><p id="status" role="status"></p><button type="button" class="btn soft" id="retry" data-test-id="runs-try-now" hidden>Try now</button></div>
   </div>
-  <h2 class="sr">Waiting for you</h2><ul class="rows" id="waiting" data-test-id="runs-waiting"></ul>
-  <h2 class="sr">Active</h2><ul class="rows" id="active"></ul>
-  <h2 class="sr">Idle</h2><ul class="rows" id="idle"></ul>
-  <div id="tabbed"></div>
-  <p class="empty" id="none" hidden></p>
+  <div id="lists" aria-busy="true">
+    <h2 class="sr" hidden>Waiting for you</h2><ul class="rows" id="waiting" data-test-id="runs-waiting" hidden></ul>
+    <h2 class="sr" hidden>Active</h2><ul class="rows" id="active" hidden></ul>
+    <h2 class="sr" hidden>Idle</h2><ul class="rows" id="idle" hidden></ul>
+    <div id="tabbed"></div>
+    <ul class="rows ghosts" id="ghosts" aria-hidden="true">
+      <li><i></i><i style="width: 46%"></i><i style="width: 58%"></i></li>
+      <li><i></i><i style="width: 38%"></i><i style="width: 44%"></i></li>
+      <li><i></i><i style="width: 52%"></i><i style="width: 50%"></i></li>
+      <li><i></i><i style="width: 34%"></i><i style="width: 61%"></i></li>
+      <li><i></i><i style="width: 43%"></i><i style="width: 47%"></i></li>
+      <li><i></i><i style="width: 49%"></i><i style="width: 55%"></i></li>
+    </ul>
+  </div>
+  <div id="none" hidden><p class="empty"></p><button type="button" class="btn soft" data-test-id="runs-empty-new-session">New session</button></div>
   <div class="foot">
     <button type="button" id="show-hidden" class="btn quiet" aria-pressed="false" data-test-id="runs-show-hidden" hidden></button>
-    <p id="status" class="empty" role="status">Loading…</p>
   </div>
 </main>
 <dialog id="new-dialog" class="dialog" aria-labelledby="new-title" data-test-id="runs-new-session-dialog">
@@ -129,18 +153,23 @@ const GROUPS = ['waiting', 'active', 'idle'];
 const TOKEN = $('meta[name="open-token"]').content;
 
 let sessions = [], timer = 0, loading = false, loaded = false, showHidden = false;
+let partial = true; // the sessions without a terminal are not read yet, so one that is missing is not gone
+let cold = false, arriving = false; // the read takes long enough to say so, and its rows come with this render
 const openIds = new Set(); // the sessions open in the list, in the order they were opened
 let openId = null, agentId = null; // the open session in use (address, keys, terminal), and the sub-agent in the side panel
 let used = null; // the open row last clicked or focused
 let emptyTab = null; // the id of the open tab, if no terminal is in it: then no session is open
 let openTerminal = null, wanted = null; // the terminal of the open session, and { id, pane } of one that was just started
+let inPane = null; // { id, shell }: the session whose terminal is shown, and the shell in which it was typed
 const modes = new Map(); // view by session; when absent, the terminal if it runs here, else Steps
 const HIDDEN = 'runs-hidden-sessions'; // where this page kept the hidden sessions before the server did
 let hides = 0; // how many times one was hidden or shown again
 const rows = new Map();
 const GROUP_BY = 'runs-group-by'; // kept on this device
 let byTab = false;
-try { byTab = localStorage.getItem(GROUP_BY) === 'tab'; } catch {}
+const LAST_TAB = 'runs-last-tab'; // the id of the tab used last on this device, '' if there are no tabs
+let lastTab = '';
+try { byTab = localStorage.getItem(GROUP_BY) === 'tab'; lastTab = localStorage.getItem(LAST_TAB) || ''; } catch {}
 const sections = new Map(); // by tab: the heading and list of a tab id, or of '' for no tab
 const infos = new Map(); // /api/session answers
 
@@ -300,8 +329,10 @@ function tabGroups(shown) {
 function render() {
   if (!loaded) return;
   // The id changes when the logs get the session, or when Claude Code starts another one in the terminal.
-  if (openTerminal && openId && !sessions.some((s) => s.id === openId)) {
-    const same = sessions.find((s) => s.terminal?.id === openTerminal);
+  // An agent that is typed in a shell takes the place of that shell, and gives it back when it ends.
+  const was = sessions.find((s) => s.id === openId);
+  if (openTerminal && openId && (!was || (inPane?.id === openId && !was.terminal))) {
+    const same = byTerminal(openTerminal) ?? sessions.find((s) => s.terminal?.shell === openTerminal) ?? byTerminal(inPane?.shell);
     if (same) { openIds.delete(openId); openIds.add(openId = same.id); modes.set(openId, 'terminal'); history.replaceState(entry(), '', address()); }
   }
   const now = Date.now(), all = recent(), shown = listed(), grouped = families(shown);
@@ -312,7 +343,7 @@ function render() {
     if (s) { openIds.add(openId = s.id); modes.set(openId, 'terminal'); }
   }
   // A session or sub-agent that is gone cannot stay open.
-  for (const id of openIds) if (!shown.some((s) => s.id === id)) openIds.delete(id);
+  if (!partial) for (const id of openIds) if (!shown.some((s) => s.id === id)) openIds.delete(id);
   if (!emptyTab && !openIds.has(openId)) {
     // The panes beside a terminal that is gone stay.
     const beside = openId && byTerminal(TermView.other());
@@ -321,10 +352,11 @@ function render() {
   }
   // A terminal row is the choice for the one terminal pane, so only the chosen one counts as open.
   for (const id of openIds) if (id !== openId && isTerminal(id)) openIds.delete(id);
-  if (agentId && !owner()) agentId = null;
+  if (!partial && agentId && !owner()) agentId = null;
 
   const here = current(), inTerminal = here && viewOf(here) === 'terminal';
   openTerminal = here?.terminal?.id ?? null;
+  inPane = inTerminal ? { id: here.id, shell: here.terminal.shell } : null;
   // First, so that a canvas in a row measures the right width.
   const about = { sessions, title: titleOf, where: projectOf, of: byTerminal, current: here };
   if (inTerminal) TermView.show(here, about); else if (emptyTab) TermView.show(null, about, Panes.tab(emptyTab)); else TermView.hide(about);
@@ -336,7 +368,10 @@ function render() {
     list.hidden = !items.length;
     items.forEach(({ s, depth }, i) => {
       let li = rows.get(s.id);
-      if (!li) rows.set(s.id, li = makeRow(s));
+      if (!li) {
+        rows.set(s.id, li = makeRow(s));
+        if (arriving) li.animate({ opacity: [0, 1] }, { duration: 150, easing: 'ease-out' });
+      }
       keep.add(s.id);
       if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null);
       updateRow(li, s, now, depth);
@@ -365,19 +400,29 @@ function render() {
     sections.delete(id);
   }
   for (const [id, li] of rows) if (!keep.has(id)) { li.remove(); rows.delete(id); }
-  if (agentId) showAgent(owner(), agentId); else panel.close();
+  if (agentId && owner()) showAgent(owner(), agentId); else panel.close();
   if (focused !== document.activeElement && !panel.dialog.open) {
     const back = focused.isConnected ? focused : focused.dataset?.agent && $(`#body [data-agent="${CSS.escape(focused.dataset.agent)}"]`);
     back?.focus({ preventScroll: true });
   }
 
   const off = all.filter((s) => s.hidden).length;
-  $('#none').hidden = !!shown.length;
-  put($('#none'), off ? 'Every session is hidden.' : 'No session was active in the last 24 hours.');
+  $('#none').hidden = partial || !!shown.length;
+  $('#none .btn').hidden = !!off;
+  put($('#none p'), off ? 'Every session is hidden.' : 'No session was active in the last 24 hours.');
   $('#show-hidden').hidden = !off;
   put($('#show-hidden'), showHidden ? 'Stop showing hidden' : `Show ${off} hidden`);
   set($('#show-hidden'), { 'aria-pressed': showHidden });
   Dash.live(sessions, openIds, openId, (s) => s.terminal && Panes.tabOf(s.terminal.id)?.name);
+  keepTab(emptyTab ?? (inTerminal ? Panes.tabOf(openTerminal)?.id : null));
+}
+
+// The tab to open after a restart of the server. open: the one that is shown, if any.
+function keepTab(open) {
+  const id = open ?? (Panes.tab(lastTab) ?? Panes.tabs()[0])?.id ?? '';
+  if (id === lastTab) return;
+  lastTab = id;
+  try { localStorage.setItem(LAST_TAB, id); } catch {}
 }
 
 /* ---------- Scrolling ---------- */
@@ -517,6 +562,8 @@ RunsDraw.setup({
   session: showSession,
 });
 $('#body').after(TermView.strip, TermView.pane);
+// So that the tabs do not push the page down when they come.
+if (lastTab) { TermView.strip.classList.add('held'); TermView.strip.hidden = false; }
 // A terminal hides the heading, so the tab bar says which computer this is too.
 const host = $('#body > .host').cloneNode(true);
 host.dataset.testId = 'tabs-host';
@@ -536,6 +583,7 @@ TermView.setup({
   here: terminalHere,
   fresh: (into) => newSession(undefined, into),
   say: toast,
+  changed: () => poll(),
   details(mode) { const id = openId; change(() => modes.set(id, mode)); bringUp(id); rows.get(id)?.querySelector('.open').focus({ preventScroll: true }); },
 });
 
@@ -596,13 +644,7 @@ const pickedFolders = new Set();
 let newInto = null; // the pane that will show the new session
 function newSession(id, into = null) {
   newInto = into;
-  const folders = new Map();
-  // A session that only runs here is not in the logs, so the server would not know it.
-  for (const s of sessions) if (s.cwd && !s.terminal?.only && (!folders.has(s.cwd) || s.id === id)) folders.set(s.cwd, s.id);
-  const select = $('#new-folder');
-  select.replaceChildren(new Option('Choose a folder', ''), ...[...folders].sort(([a], [b]) => a.localeCompare(b)).map(([dir, s]) => new Option(dir, s)));
-  for (const dir of pickedFolders) folderOption(dir);
-  select.value = [...folders.values()].includes(id) ? id : '';
+  listFolders(id);
   const prompt = $('#new-prompt');
   prompt.value = id ? `Continued from: ${id}\nTopic: ` : '';
   put($('#new-error'), TOKEN.startsWith('{{') ? 'Restart the dashboard server, then reload this page, to open sessions.' : '');
@@ -612,6 +654,24 @@ function newSession(id, into = null) {
   $('#new-dialog').showModal();
   prompt.focus();
   prompt.setSelectionRange(prompt.value.length, prompt.value.length);
+}
+
+// id: the session whose folder is chosen.
+function listFolders(id) {
+  const folders = new Map();
+  // A session that only runs here is not in the logs, so the server would not know it.
+  for (const s of sessions) if (s.cwd && !s.terminal?.only && (!folders.has(s.cwd) || s.id === id)) folders.set(s.cwd, s.id);
+  const select = $('#new-folder');
+  select.replaceChildren(new Option('Choose a folder', ''), ...[...folders].sort(([a], [b]) => a.localeCompare(b)).map(([dir, s]) => new Option(dir, s)));
+  for (const dir of pickedFolders) folderOption(dir);
+  select.value = [...folders.values()].includes(id) ? id : '';
+}
+// The dialog was open while the other sessions came, which have more folders.
+function moreFolders() {
+  const { value, text } = $('#new-folder').selectedOptions[0];
+  listFolders();
+  const same = [...$('#new-folder').options].find((o) => o.text === text);
+  if (value && same) same.selected = true;
 }
 
 // The option of a folder that was picked. A listed one keeps its session.
@@ -701,6 +761,65 @@ async function startSession(event) {
 }
 
 /* ---------- Polling ---------- */
+// Says it only after a second, so that a quick start never flashes it.
+const slow = [[1000, 'Reading sessions…'], [2500, 'Reading sessions… The first read after a restart takes a few seconds.']]
+  .map(([ms, text]) => setTimeout(() => { cold = true; tell(text, 'running'); }, ms));
+const retry = $('#retry');
+// state: 'running', 'bad' for a read that failed, or '' for nothing to say.
+function tell(text, state = '') {
+  if (state !== 'running') for (const wait of slow) clearTimeout(wait);
+  const bad = state === 'bad', here = document.activeElement === retry;
+  put($('#status'), text);
+  mark($('#reading .slot'), state === 'running' ? state : '');
+  $('#reading').classList.toggle('bad', bad);
+  set(retry, { 'aria-disabled': false });
+  retry.hidden = !bad;
+  if (here && !bad) $('#body').focus({ preventScroll: true });
+  showGhosts(partial && !bad);
+}
+function showGhosts(on) {
+  $('#ghosts').hidden = !on;
+  $('#ghosts').classList.toggle('few', loaded);
+  set($('#lists'), { 'aria-busy': on });
+}
+retry.onclick = () => {
+  if (retry.getAttribute('aria-disabled') === 'true') return;
+  // The button stays, as it has the focus.
+  set(retry, { 'aria-disabled': true });
+  put($('#status'), 'Reading sessions…');
+  poll();
+};
+
+// What an answer opens until all sessions are read. early: this one has only those with a terminal.
+function arrive(early, viewed) {
+  const asks = location.hash === '#new';
+  // After a restart, the tab used last. Not if a page shows a terminal already: opening one changes its size there.
+  const tab = !location.hash && !viewed && (Panes.tab(lastTab) ?? Panes.tabs()[0]);
+  if (asks) { openId = agentId = null; openIds.clear(); }
+  else if (tab) emptyTab = tab.id; // render() finds the session in it
+  // With no address the top session opens, as it is the one that needs the user.
+  else if (!location.hash && !early) {
+    // Not a terminal: opening it here changes its size for whoever uses it now.
+    const top = families(listed().filter((s) => !s.terminal)).sort((a, b) => GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group))[0];
+    openId = top?.rows.find(({ s }) => groupOf(s) === top.group).s.id ?? null;
+    if (openId) openIds.add(openId);
+  }
+  arriving = !early && cold && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  render();
+  arriving = false;
+  // An address from a link, as from the sidebar of another page: its row may be far down.
+  if (!early && !history.state && location.hash) bringUp(openId, false);
+  if (!early || tab) history.replaceState(entry(), '', address());
+  // Not away from where the user already types.
+  if (tab && document.activeElement === document.body) TermView.focus();
+  if (early) return;
+  if (asks) newSession();
+  else {
+    TermView.adopt();
+    if ($('#new-dialog').open) moreFolders();
+  }
+}
+
 let again = false; // a poll was asked for while one was running
 async function poll() {
   clearTimeout(timer);
@@ -710,34 +829,27 @@ async function poll() {
   again = false;
   try {
     if (!loaded) await uploadHidden().catch(() => {}); // the next load tries again
-    const before = hides, res = await fetch('/api/runs');
+    // The dialog for a new session needs the folders of all sessions.
+    const first = !loaded && location.hash !== '#new';
+    const before = hides, res = await fetch(`/api/runs${first ? '?first' : ''}`);
     if (!res.ok) throw new Error(res.status);
-    const { sessions: read, layout } = await res.json();
+    const { sessions: read, layout, partial: early = false, viewed = true } = await res.json();
     // Read before the last hide, so it would undo that for a moment.
-    if (before === hides) sessions = read; else again = true;
-    Panes.read(layout);
-    if (!loaded) {
-      loaded = true;
-      const asks = location.hash === '#new';
-      if (asks) { openId = agentId = null; openIds.clear(); }
-      // With no address the top session opens, as it is the one that needs the user.
-      else if (!location.hash) {
-        // Not a terminal: opening it here changes its size for whoever uses it now.
-        const top = families(listed().filter((s) => !s.terminal)).sort((a, b) => GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group))[0];
-        openId = top?.rows.find(({ s }) => groupOf(s) === top.group).s.id ?? null;
-        if (openId) openIds.add(openId);
-      }
-      render();
-      // An address from a link, as from the sidebar of another page: its row may be far down.
-      if (!history.state && location.hash) bringUp(openId, false);
-      history.replaceState(entry(), '', address());
-      if (!asks) TermView.adopt();
-      if (asks) newSession();
+    const late = before !== hides;
+    if (late || early) again = true;
+    if (!late) sessions = read;
+    Panes.read(layout, sessions);
+    loaded = true;
+    if (partial && !late) {
+      partial = early;
+      arrive(early, viewed);
     } else render();
     openWanted();
-    put($('#status'), '');
+    // The words for a slow read go on until the rest is here.
+    if (!partial) tell(''); else if (!retry.hidden) tell('Reading sessions…', 'running'); else showGhosts(true);
   } catch (e) {
-    put($('#status'), `Could not load sessions (${e.message}). Retrying.`);
+    $('.live .ghosts').hidden = true;
+    tell(`Could not load sessions (${e.message}). Trying again every few seconds.`, 'bad');
   }
   loading = false;
   if (again) return poll();
@@ -763,7 +875,7 @@ for (const b of groupBy) b.onclick = () => {
   render();
 };
 showGroupBy();
-$('#new-session').onclick = () => newSession();
+$('#new-session').onclick = $('#none .btn').onclick = () => newSession();
 $('#new-form').onsubmit = startSession;
 $('#new-tool').onchange = askPrompt;
 $('#new-pick').onclick = pickFolder;

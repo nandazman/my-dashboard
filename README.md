@@ -438,6 +438,8 @@ The program runs in your terminal as usual, but the server owns it: the dashboar
 
 "Close session" in the dashboard also ends the shell that you typed `dash` in, with code 0, so its tab closes with everything that runs in it. Nothing else does that: not the end of the program, nor of the server. It works for PowerShell, cmd and bash that wait for commands. If a script or a `.cmd` file started dash, the tab stays open and dash says so.
 
+In a shell of the dashboard, the session takes the pane of that shell, and the shell comes back when the session ends or is closed. After a restart of the server, both come back.
+
 To use it under the usual names, add the two functions of [step 6](#6-start-your-first-session) to your PowerShell profile. `claude.exe` still starts the original. With another port, set `PORT` for dash too. dash proves that it can read the login secret, and checks that the server can as well, before it sends anything.
 
 Only sessions started in the app or with `dash` can be replied to or stopped.

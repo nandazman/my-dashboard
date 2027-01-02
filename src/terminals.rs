@@ -116,6 +116,8 @@ pub struct Start {
     pub size: (u16, u16),
     /// The id of the session in the logs, if it is known before the start.
     pub recorded: Option<String>,
+    /// The shell of this server in which `dash` was typed.
+    pub shell: Option<Arc<Terminal>>,
 }
 
 impl Start {
@@ -150,6 +152,7 @@ impl Start {
             env: None,
             size: FIRST_SIZE,
             recorded,
+            shell: None,
         })
     }
 
@@ -163,6 +166,7 @@ impl Start {
             env: None,
             size: FIRST_SIZE,
             recorded: Some(id.into()),
+            shell: None,
         })
     }
 
@@ -236,6 +240,9 @@ pub struct Saved {
     pub cwd: String,
     /// The id in the logs, if there is one yet.
     pub session: Option<String>,
+    /// The id of the shell whose pane it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
 }
 
 struct Started {
@@ -333,6 +340,8 @@ pub struct Terminal {
     dash: watch::Sender<bool>,
     /// The user closed the session with the button of the page. Never set for any other end.
     closed: AtomicBool,
+    /// The shell in which it was typed. Until it ends, it has the pane of that shell, which is not listed.
+    shell: Option<Arc<Terminal>>,
 }
 
 /// The Esc key. As a single byte, it is lost if a mouse or focus report comes right after it: together they
@@ -343,6 +352,19 @@ const ESC: &[u8] = b"\x1b[27u";
 impl Terminal {
     fn running(&self) -> bool {
         self.session.state().0.is_none()
+    }
+
+    /// The shell in which it was typed, if that still runs.
+    fn shell(&self) -> Option<&Arc<Terminal>> {
+        self.shell.as_ref().filter(|shell| shell.running())
+    }
+
+    /// The shell gets the size too: it has the same pane, and `dash` draws in it.
+    fn resize(&self, cols: u16, rows: u16) {
+        self.session.resize(cols, rows);
+        if let Some(shell) = self.shell() {
+            shell.session.resize(cols, rows);
+        }
     }
 
     async fn typed(&self, data: Bytes) {
@@ -584,6 +606,7 @@ impl Terminal {
             exited: exited.map(|code| self.code(code)),
             only,
             dash: *self.dash.borrow(),
+            shell: self.shell().map(|shell| shell.id.clone()),
             closed: false,
             asks,
         }
@@ -614,6 +637,8 @@ pub struct Terminals {
     access: Arc<Access>,
     /// A place for each prompt that is held.
     pub holding: Semaphore,
+    /// Whether a page has shown one of them since the start of the server.
+    pub viewed: AtomicBool,
     /// See `Saved`. One for each port, as two servers must not open the same sessions.
     file: PathBuf,
 }
@@ -627,6 +652,7 @@ impl Terminals {
             origin: format!("http://127.0.0.1:{port}"),
             access,
             holding: Semaphore::new(MAX_HELD),
+            viewed: AtomicBool::new(false),
             file: crate::auth::folder().join(format!("terminals-{port}.json")),
         }
     }
@@ -654,6 +680,7 @@ impl Terminals {
                 tool: t.tool,
                 cwd: t.cwd.clone(),
                 session: t.recorded(),
+                shell: t.shell.as_ref().map(|shell| shell.id.clone()),
             });
             let next: Vec<_> = next.collect();
             // If it cannot be written, the next tick tries again.
@@ -716,7 +743,8 @@ impl Terminals {
                 server,
                 secret,
             } = start.spec(&origin)?;
-            let opened = if start.env.is_some() { "dash" } else { "app" };
+            let outside = start.env.is_some() && start.shell.is_none();
+            let opened = if outside { "dash" } else { "app" };
             let terminal = Terminal {
                 id,
                 tool: start.tool,
@@ -733,6 +761,7 @@ impl Terminals {
                 clients: Arc::new(Semaphore::new(MAX_CLIENTS)),
                 dash: watch::Sender::new(false),
                 closed: AtomicBool::new(false),
+                shell: start.shell,
             };
             Ok::<_, Error>(Arc::new(terminal))
         })
@@ -765,6 +794,13 @@ impl Terminals {
         // Of two for one session, the running one, else the later one, is shown.
         all.sort_by_key(|t| (t.running(), t.started as i64));
         let running: Vec<_> = all.iter().filter(|t| t.running()).cloned().collect();
+        // The agent has the pane of its shell while it runs, and the shell has it again after that.
+        let behind: HashSet<_> = running
+            .iter()
+            .filter_map(|t| Some(&t.shell()?.id))
+            .collect();
+        all.retain(|t| !behind.contains(&t.id));
+        let left = |t: &Terminal| !t.running() && t.shell().is_some();
         let mut rows: HashMap<String, Arc<Terminal>> = HashMap::new();
         let mut asking = HashMap::new();
         let mut busy = HashSet::new();
@@ -836,9 +872,10 @@ impl Terminals {
                         agent.waiting_for = None;
                     }
                 }
-                s.terminal = Some(shown);
+                s.terminal = Some(shown).filter(|_| !left(&terminal));
             }
         }
+        rows.retain(|_, t| !left(t));
         sessions.extend(rows.into_iter().map(|(id, t)| t.row(id, live)));
         // opencode can write nothing for minutes, as during a long command, but its events tell that it works.
         for s in sessions.iter_mut().filter(|s| s.source == Some("opencode")) {
@@ -910,6 +947,7 @@ async fn page_socket(
     let Ok(place) = terminal.clients.clone().try_acquire_owned() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "too many clients").into_response();
     };
+    app.viewed.store(true, Ordering::Relaxed);
     upgrade
         .max_message_size(MAX_MESSAGE)
         .protocols(["terminal"])
@@ -935,6 +973,9 @@ struct Request {
     env: Vec<(String, String)>,
     cols: u16,
     rows: u16,
+    /// The processes in the console of `dash`. Empty from an older one.
+    #[serde(default)]
+    console: Vec<u32>,
 }
 
 /// web::guard has checked the code: it is signed with the login secret and works once. Unlike a page,
@@ -955,7 +996,10 @@ async fn dash_socket(
             match start_for_dash(&app, &first).await {
                 Ok((terminal, place)) => {
                     let size = terminal.session.size();
-                    terminal.dash.send_replace(true);
+                    if let Some(shell) = &terminal.shell {
+                        shell.session.tell_agent();
+                    }
+                    terminal.dash.send_replace(terminal.shell.is_none());
                     serve_client(terminal.clone(), socket, place, Some(size), true).await;
                     terminal.dash.send_replace(false);
                 }
@@ -983,6 +1027,13 @@ async fn start_for_dash(
         }
         _ => None,
     };
+    // By its console, not by a variable: a window that was opened from the shell would have that too.
+    let shell = app.all().into_iter().find(|t| {
+        let pid = t.session.child_pid;
+        t.tool == Tool::Shell
+            && t.running()
+            && pid.is_some_and(|pid| request.console.contains(&pid))
+    });
     let start = Start {
         tool,
         args: request.args,
@@ -993,6 +1044,7 @@ async fn start_for_dash(
             size(request.rows, FIRST_SIZE.1),
         ),
         recorded,
+        shell,
     };
     let terminal = app.start(start).await?;
     let place = terminal.clients.clone().try_acquire_owned()?;
@@ -1007,13 +1059,14 @@ async fn send(socket: &mut WebSocket, message: Message) -> bool {
 /// Server to client: first the replay, as pairs of text "replay COLS ROWS" and a binary message, then
 /// text "live COLS ROWS" with the size now; later binary messages are live output, and text "size COLS ROWS"
 /// comes before output for another size. Text "exit CODE" means the child ended. A page also gets text
-/// "dash 1" while `dash` shows the session in a terminal, and "dash 0" when that ends. `dash` gets text
-/// "closed" before "exit" if the user closed the session in the page.
+/// "dash 1" while `dash` shows the session in a terminal, and "dash 0" when that ends, and "agent" when one was
+/// started from this shell. `dash` gets text "closed" before "exit" if the user closed the session in the page,
+/// but not in a shell of this server, which takes its pane back.
 /// Client to server: binary is terminal input; text "resize COLS ROWS" is the size of the client.
 /// `own` is that size, if it is already known.
 ///
 /// The terminal has one size, so it takes that of the client that typed or changed size last. While
-/// `dash` is there, that is always the size of `dash`.
+/// `dash` is there, that is always the size of `dash`. Not in a shell of this server: a page shows both.
 async fn serve_client(
     terminal: Arc<Terminal>,
     mut socket: WebSocket,
@@ -1024,6 +1077,8 @@ async fn serve_client(
     let session = &terminal.session;
     let mut dash = terminal.dash.subscribe();
     let held = || !is_dash && *terminal.dash.borrow();
+    let follows = is_dash && terminal.shell.is_some();
+    own = own.filter(|_| !follows);
     let Attached {
         replay,
         mut truncated,
@@ -1057,6 +1112,7 @@ async fn serve_client(
             event = events.recv() => {
                 if is_dash
                     && matches!(event, Ok(Event::Exit(_)))
+                    && !follows
                     && terminal.closed.load(Ordering::Relaxed)
                     && !send(&mut socket, line("closed".into())).await
                 {
@@ -1066,6 +1122,7 @@ async fn serve_client(
                     Ok(Event::Output(data)) => Message::Binary(data),
                     Ok(Event::Size(cols, rows)) => line(format!("size {cols} {rows}")),
                     Ok(Event::Exit(code)) => line(format!("exit {}", terminal.code(code))),
+                    Ok(Event::Agent) => line("agent".into()),
                     // The client fell behind. Drop it; it reconnects and gets a replay.
                     Err(RecvError::Lagged(_) | RecvError::Closed) => return,
                 };
@@ -1090,20 +1147,20 @@ async fn serve_client(
                     Some(Ok(Message::Binary(data))) => {
                         let _keys = terminal.keys.lock().await;
                         if let Some((cols, rows)) = own.filter(|own| !held() && *own != session.size() && typed(&data)) {
-                            session.resize(cols, rows);
+                            terminal.resize(cols, rows);
                         }
                         if timeout(SEND_TIME, terminal.typed(data)).await.is_err() {
                             return;
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
-                        if let Some((cols, rows)) = parse_resize(&text) {
+                        if let Some((cols, rows)) = parse_resize(&text).filter(|_| !follows) {
                             let _keys = terminal.keys.lock().await;
                             own = Some((cols, rows));
                             if held() {
                                 continue;
                             }
-                            session.resize(cols, rows);
+                            terminal.resize(cols, rows);
                             if std::mem::take(&mut truncated) {
                                 let terminal = terminal.clone();
                                 tokio::spawn(async move { terminal.session.redraw().await });

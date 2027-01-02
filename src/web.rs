@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     io::Write,
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, atomic::Ordering},
     time::Duration,
 };
 
@@ -53,6 +53,8 @@ pub struct Sessions {
     terminals: Arc<Terminals>,
     live: LiveReader,
     scanner: Mutex<Scanner>,
+    /// What `reopen` read, for a page that cannot wait for all logs. None once they are read.
+    early: Mutex<Option<(Vec<Session>, Arc<Live>)>>,
     opencode: Mutex<Opencode>,
     /// The References list last sent for each session, so that a place in it means what the page shows.
     lists: Mutex<Vec<(String, Arc<List>)>>,
@@ -84,6 +86,7 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> (Arc<Sessions>, Route
         terminals,
         live: LiveReader::claude(),
         scanner: Mutex::default(),
+        early: Mutex::default(),
         opencode: Mutex::new(Opencode::new(db)),
         lists: Mutex::default(),
         histories: Mutex::default(),
@@ -418,12 +421,24 @@ impl Sessions {
         let layouts = || self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         let placed = layouts().terminals();
         let mut saved = self.terminals.saved();
-        saved.retain(|old| placed.contains(&old.id));
+        let own = saved.iter().map(|old| &old.id);
+        let own: HashSet<_> = own.filter(|id| placed.contains(*id)).cloned().collect();
+        let in_shell = |old: &Saved| old.shell.as_ref().is_some_and(|id| own.contains(id));
+        saved.retain(|old| own.contains(&old.id) || in_shell(old));
         let mut lost = HashSet::new();
         if !saved.is_empty() {
             let live = self.live.run().await;
             let known = Arc::new(live.clone().unwrap_or_default());
-            let sessions = self.recorded_sessions(known).await;
+            // Only these, as the page waits for this and reading all logs can take many seconds.
+            let only = saved.iter().filter_map(|old| old.session.clone()).collect();
+            let logs = self.claude.join("projects");
+            let then = known.clone();
+            let scan = move || {
+                let scan = Scanner::only(only).scan(&logs, js::now(), &then);
+                scan.sessions
+            };
+            let sessions = blocking(scan).await.unwrap_or_default();
+            let mut sessions = self.with_others(sessions).await;
             let mut used = HashSet::new();
             for old in saved {
                 let twice = old.session.clone().is_some_and(|id| !used.insert(id));
@@ -432,7 +447,11 @@ impl Sessions {
                     start => start,
                 };
                 let opened = match start {
-                    Ok(start) => self.terminals.start_as(old.id.clone(), start).await,
+                    Ok(mut start) => {
+                        let shell = old.shell.as_ref();
+                        start.shell = shell.and_then(|id| self.terminals.running(id));
+                        self.terminals.start_as(old.id.clone(), start).await
+                    }
                     Err(e) => Err(e),
                 };
                 if let Err(e) = opened {
@@ -441,8 +460,14 @@ impl Sessions {
                     lost.insert(old.id);
                 }
             }
+            sessions.retain(|s| used.contains(&s.id));
+            *self.early() = Some((sessions, known));
         }
         layouts().reopened(&self.terminals.ids(), &lost);
+    }
+
+    fn early(&self) -> MutexGuard<'_, Option<(Vec<Session>, Arc<Live>)>> {
+        self.early.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Claude Code only.
@@ -464,7 +489,12 @@ impl Sessions {
 
     /// Recorded sessions, including those available as working directories for new terminals.
     async fn recorded_sessions(self: &Arc<Self>, live: Arc<Live>) -> Vec<Session> {
-        let mut sessions = self.scan_with(live).await.sessions;
+        let sessions = self.scan_with(live).await.sessions;
+        self.with_others(sessions).await
+    }
+
+    /// Adds those of opencode and Codex.
+    async fn with_others(self: &Arc<Self>, mut sessions: Vec<Session>) -> Vec<Session> {
         sessions.extend(self.opencode(|o| o.sessions(js::now())).await);
         for codex in blocking(codex::sessions).await.unwrap_or_default() {
             if !sessions.iter().any(|s| s.id == codex.id) {
@@ -581,18 +611,45 @@ impl Named {
     }
 }
 
-async fn runs(State(app): State<App>) -> Response {
+/// With `?first`, which a page asks for when it opens, this does not wait for all logs after a restart.
+async fn runs(State(app): State<App>, query: Pairs) -> Response {
     #[derive(Serialize)]
     struct Body {
         sessions: Vec<Session>,
         layout: Layout,
+        #[serde(flatten)]
+        first: Option<First>,
     }
+    #[derive(Serialize)]
+    struct First {
+        /// Only the sessions with a terminal are here. The others need another request.
+        partial: bool,
+        /// A page has shown a terminal, so opening one could change its size for somebody.
+        viewed: bool,
+    }
+    let first = query.iter().any(|(key, _)| key == "first");
     // First, so that every terminal in it is among the sessions.
     let layout = {
         let layouts = app.layouts.lock().unwrap_or_else(|e| e.into_inner());
         layouts.now()
     };
-    let mut sessions = app.sessions().await;
+    let early = if first { app.early().clone() } else { None };
+    let first = first.then(|| First {
+        partial: early.is_some(),
+        viewed: app.terminals.viewed.load(Ordering::Relaxed),
+    });
+    let mut sessions = match early {
+        Some((mut sessions, live)) => {
+            app.terminals.show(&mut sessions, &live);
+            sessions.retain(|s| s.terminal.is_some());
+            sessions
+        }
+        None => {
+            let sessions = app.sessions().await;
+            *app.early() = None;
+            sessions
+        }
+    };
     sessions.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
     {
         let hidden = app.hidden.lock().unwrap_or_else(|e| e.into_inner());
@@ -601,9 +658,16 @@ async fn runs(State(app): State<App>) -> Response {
         }
     }
     let shown = sessions.iter().filter(|s| !s.hidden);
-    let shown = shown.filter_map(|s| Some(s.terminal.as_ref()?.id.clone()));
+    let shown = shown.filter_map(|s| s.terminal.as_ref());
+    // The layout has the shell, also while an agent has its pane.
+    let shown = shown.map(|t| t.shell.as_ref().unwrap_or(&t.id).clone());
     let layout = layout.keep(&shown.collect());
-    Json(Body { sessions, layout }).into_response()
+    let body = Body {
+        sessions,
+        layout,
+        first,
+    };
+    Json(body).into_response()
 }
 
 fn param<'a>(query: &'a Pairs, name: &str) -> &'a str {

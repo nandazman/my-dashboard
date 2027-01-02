@@ -52,7 +52,7 @@ const Panes = (() => {
   const findPane = (l, test) => { for (const tab of l.tabs) { const pane = leaves(tab.root).find(test); if (pane) return { tab, pane }; } return null; };
   const make = {
     // A tab with one pane. Without a terminal, the pane asks what it should show.
-    tab: (id, pane, terminal, name) => (l) => {
+    tab: (id, pane, shown, name, terminal = homeOf(shown)) => (l) => {
       if (terminal && findPane(l, (p) => p.terminal === terminal)) return false;
       l.tabs.push({ id, name: clean(name), root: { id: pane, terminal } });
     },
@@ -82,7 +82,7 @@ const Panes = (() => {
       if (!parent || (found.pane.terminal && !leaves(found.tab.root).some((p) => p.terminal))) l.tabs.splice(l.tabs.indexOf(found.tab), 1);
     },
     // A terminal is in one pane only, so it leaves the one it was in. name: for a tab that has none of its own yet.
-    put: (id, terminal, name) => (l) => {
+    put: (id, shown, name, terminal = homeOf(shown)) => (l) => {
       const to = findPane(l, (p) => p.id === id);
       if (!to) return false;
       const old = findPane(l, (p) => p.terminal === terminal);
@@ -102,8 +102,16 @@ const Panes = (() => {
   /* ---------- Keeping it ---------- */
   // base: the layout of the server. now: with the changes that it does not have yet.
   let base = { rev: 0, tabs: [] }, now = base, waits = [], sending = false, on = {}; // post(), changed(), failed()
+  // An agent that was typed in a shell has the pane of that shell until it ends. The layout keeps the shell, and
+  // only `now` has the agent in its place.
+  let typed = []; // { id, shell } of such terminals
+  const homeOf = (terminal) => typed.find((t) => t.id === terminal)?.shell ?? terminal;
+  function settle(layout) {
+    base = layout;
+    now = structuredClone(waits.reduce(apply, base));
+    for (const { root } of now.tabs) for (const p of leaves(root)) p.terminal = typed.find((t) => t.shell === p.terminal)?.id ?? p.terminal;
+  }
   const apply = (layout, change) => { const copy = structuredClone(layout); return change(copy) === false ? layout : copy; };
-  const settle = (layout) => { base = layout; now = waits.reduce(apply, base); };
   async function send() {
     if (sending) return;
     sending = true;
@@ -130,7 +138,10 @@ const Panes = (() => {
     leaves, beside, places, next, make, UNNAMED, MOST,
     setup(handlers) { on = handlers; },
     // What a poll read. An answer from before the last change is older.
-    read(layout) { if (!sending && layout.rev >= base.rev) settle(layout); },
+    read(layout, sessions) {
+      typed = sessions.map((s) => s.terminal).filter((t) => t?.shell);
+      settle(!sending && layout.rev >= base.rev ? layout : base);
+    },
     // Shows at once, and is saved in the background.
     change(change) { waits.push(change); settle(base); send(); on.changed(); },
     tabOf: (terminal) => findPane(now, (p) => p.terminal === terminal)?.tab ?? null,

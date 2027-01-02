@@ -4,7 +4,11 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
 };
 
 use serde::{Deserialize, Serialize};
@@ -651,7 +655,7 @@ struct Meta {
     tool_use_id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Agent {
     pub id: String,
@@ -681,7 +685,7 @@ impl Agent {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub id: String,
@@ -735,6 +739,9 @@ pub struct Terminal {
     pub only: bool,
     /// `dash` shows it in the user's own terminal.
     pub dash: bool,
+    /// The id of the shell in which it was typed. It has the pane of that shell until it ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
     /// The user closed it in the page, and nothing happened in it since. Its end is no news then.
     #[serde(skip_serializing_if = "is_false")]
     pub closed: bool,
@@ -884,6 +891,29 @@ fn cached<T>(
     Some((value, mtime))
 }
 
+/// Fills an empty cache on several threads. A file that fails here is left to `cached`.
+fn read_all<T: Send + Sync>(
+    files: &HashSet<PathBuf>,
+    parse: fn(&Path) -> io::Result<T>,
+) -> Cache<T> {
+    const THREADS: usize = 8;
+    let files: Vec<&PathBuf> = files.iter().collect();
+    let next = AtomicUsize::new(0);
+    let read = || {
+        let mut part = Cache::new();
+        while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            cached(&mut part, file, parse);
+        }
+        part
+    };
+    thread::scope(|scope| {
+        let threads = 0..THREADS.min(files.len());
+        let parts: Vec<_> = threads.map(|_| scope.spawn(read)).collect();
+        let parts = parts.into_iter().filter_map(|part| part.join().ok());
+        parts.flatten().collect()
+    })
+}
+
 fn list(dir: &Path) -> Vec<(String, bool)> {
     fs::read_dir(dir).map_or_else(
         |_| Vec::new(),
@@ -903,10 +933,60 @@ pub struct Scanner {
     sessions: Cache<SessionLog>,
     agents: Cache<AgentLog>,
     metas: Cache<Meta>,
+    /// If set, every other session is left out.
+    only: Option<HashSet<String>>,
 }
 
 impl Scanner {
+    /// For the sessions with these ids.
+    pub fn only(ids: HashSet<String>) -> Self {
+        Self {
+            only: Some(ids),
+            ..Self::default()
+        }
+    }
+
+    /// A sub-agent transcript is not a session.
+    fn wants(&self, id: &str) -> bool {
+        !id.starts_with("agent-") && self.only.as_ref().is_none_or(|only| only.contains(id))
+    }
+
+    /// Reads the logs that the first scan needs, which can be gigabytes. Later scans find few changed files.
+    fn read_ahead(&mut self, root: &Path, now: f64, live: &Live) {
+        let (mut mains, mut agents) = (HashSet::new(), HashSet::new());
+        for (project, _) in list(root) {
+            let dir = root.join(project);
+            for (name, is_dir) in list(&dir) {
+                let path = dir.join(&name);
+                if !self.wants(name.strip_suffix(".jsonl").unwrap_or(&name)) {
+                    continue;
+                }
+                if is_dir {
+                    let subagents = path.join("subagents");
+                    let logs = list(&subagents).into_iter().map(|(name, _)| name);
+                    let logs = logs.filter(|n| n.starts_with("agent-") && n.ends_with(".jsonl"));
+                    let before = agents.len();
+                    agents.extend(logs.map(|name| subagents.join(name)));
+                    if agents.len() > before {
+                        mains.insert(dir.join(format!("{name}.jsonl")));
+                    }
+                } else if let Some(id) = name.strip_suffix(".jsonl") {
+                    let changed = fs::metadata(&path).and_then(|m| m.modified());
+                    let recent = changed.is_ok_and(|at| now - js::ms(at) < RECENT_MS);
+                    if recent || live.get(id).is_some_and(|o| o.status == "waiting") {
+                        mains.insert(path);
+                    }
+                }
+            }
+        }
+        self.sessions = read_all(&mains, parse_session);
+        self.agents = read_all(&agents, parse_agent);
+    }
+
     pub fn scan(&mut self, root: &Path, now: f64, live: &Live) -> Scan {
+        if self.sessions.is_empty() && self.agents.is_empty() {
+            self.read_ahead(root, now, live);
+        }
         let mut scan = Scan::default();
         // A copied project folder repeats ids. Each copy is read on its own, so its maps stay together.
         let mut copies = BTreeMap::<String, Scan>::new();
@@ -922,8 +1002,7 @@ impl Scanner {
                     Some(id) => id,
                     None => continue,
                 };
-                // A sub-agent transcript is not a session.
-                if !id.starts_with("agent-") && seen.insert(id.to_string()) {
+                if self.wants(id) && seen.insert(id.to_string()) {
                     let mut copy = Scan::default();
                     self.session(&mut copy, &dir, &project, id, now, live.get(id));
                     let Some(found) = copy.sessions.first() else {

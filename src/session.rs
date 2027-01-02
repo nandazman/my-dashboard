@@ -40,6 +40,8 @@ pub enum Event {
     Size(u16, u16),
     /// The exit code.
     Exit(u32),
+    /// An agent was started from this shell, in a terminal of its own.
+    Agent,
 }
 
 /// What to run. The program is a full path, and nothing here is read by a shell.
@@ -287,6 +289,10 @@ impl Session {
     pub fn codex_composer(&self, expected: Option<&str>) -> bool {
         let shared = self.shared.lock().unwrap();
         codex_composer(shared.screen.screen(), expected)
+    }
+
+    pub fn tell_agent(&self) {
+        let _ = self.shared.lock().unwrap().events.send(Event::Agent);
     }
 
     pub async fn write(&self, data: Bytes) {

@@ -529,7 +529,39 @@ async fn the_panes_come_back_after_the_server_was_killed() {
     // And once more, from what the second server saved.
     saved(&server, &[&first, &claude]).await;
     server.restart(&env);
+    server.terminal = first.clone();
+    let runs = |path: &str| {
+        let answer = get(server.port, path, &server.cookie);
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<Value>(body).unwrap()
+    };
+    let ids = |body: &Value| {
+        let ids = body["sessions"].as_array().unwrap().iter();
+        let mut ids: Vec<_> = ids.map(|s| s["id"].as_str().unwrap().to_string()).collect();
+        ids.sort();
+        ids
+    };
+    // A page that opens gets the sessions of the panes, and does not wait for the others.
+    let early = runs("/api/runs?first");
+    assert_eq!(ids(&early), ["ended", &format!("terminal-{first}")]);
+    assert_eq!(
+        (&early["partial"], &early["viewed"]),
+        (&json!(true), &json!(false))
+    );
+    let roots = early["layout"]["tabs"].as_array().unwrap().iter();
+    assert!(roots.map(|tab| &tab["root"]).eq(&back));
+    // The desktop app asks without that, and always gets all.
+    let all = runs("/api/runs");
+    assert!(ids(&all).contains(&"here".into()));
+    assert!(all.get("partial").is_none() && all.get("viewed").is_none());
     assert_eq!(tabs(&server), back);
+    server.attach().await;
+    let late = runs("/api/runs?first");
+    assert_eq!(ids(&late), ids(&all));
+    assert_eq!(
+        (&late["partial"], &late["viewed"]),
+        (&json!(false), &json!(true))
+    );
 }
 
 /// Silent clients keep their place only until the second ping.
@@ -1022,6 +1054,83 @@ async fn dash_ends_its_shell_only_when_the_session_is_closed_in_the_page() {
             read_until(&mut outer, "code-0").await;
         }
     }
+}
+
+/// As when `claude` is typed in a shell of the dashboard, and its function in the profile starts dash.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_agent_typed_in_a_shell_has_its_pane_until_it_ends() {
+    let mut server = Server::start_as(Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs")), None);
+    let id = "0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee";
+    let (shell, other) = (
+        server.open_tool("shell").unwrap(),
+        server.open_tool("shell").unwrap(),
+    );
+    let pane = json!({ "id": "1", "terminal": shell });
+    let layout = json!({ "rev": 0, "tabs": [{ "id": "t", "name": "x", "root": pane }] });
+    assert_eq!(server.post("/api/layout", layout).0, 200);
+    let start = format!(
+        "set PORT={}& \"{}\" codex resume {id}",
+        server.port,
+        env!("CARGO_BIN_EXE_dash")
+    );
+    // The terminals in the list, without the other shell.
+    let listed = |server: &Server| {
+        let rows = server.sessions().into_iter();
+        let terminals = rows.map(|mut s| s["terminal"].take());
+        let mut terminals = terminals.filter(|t| t["id"].is_string() && t["id"] != *other);
+        let first = terminals.next().unwrap();
+        assert_eq!(terminals.next(), None);
+        first
+    };
+    server.terminal = shell.clone();
+    let mut outer = server.attach().await;
+    for closed in [false, true] {
+        assert_eq!(listed(&server)["id"], *shell);
+        send_line(&mut outer, &start).await;
+        read_text(&mut outer, "agent").await;
+        // One entry for both, in the pane of the shell. The page sets the size.
+        let agent = listed(&server);
+        assert_eq!(
+            [&agent["tool"], &agent["shell"], &agent["dash"]],
+            [&json!("codex"), &json!(shell), &json!(false)]
+        );
+        assert_eq!(tabs(&server), [pane.clone()]);
+        let agent = agent["id"].as_str().unwrap().to_string();
+        server.terminal = agent.clone();
+        let mut page = server.attach().await;
+        let cols = if closed { 91 } else { 77 };
+        resize(&mut page, cols, 20).await;
+        read_text(&mut outer, &format!("size {cols} 20")).await;
+        send_line(&mut page, "mode con").await;
+        read_until(&mut page, &format!(" {cols}")).await;
+        if closed {
+            assert_eq!(server.close(&agent), 200);
+        } else {
+            send_line(&mut page, "exit").await;
+        }
+        read_text(&mut page, "exit 0").await;
+        assert_eq!(listed(&server)["id"], *shell);
+        // The shell still runs, also after the button in the page.
+        read_until(&mut outer, "\u{1b}[?25h\u{1b}[0m").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        send_line(&mut outer, "echo ba^ck").await;
+        read_until(&mut outer, "back").await;
+    }
+
+    send_line(&mut outer, &start).await;
+    read_text(&mut outer, "agent").await;
+    let agent = listed(&server)["id"].as_str().unwrap().to_string();
+    saved(&server, &[&shell, &other, &agent]).await;
+    server.restart(&[]);
+    let again = listed(&server);
+    assert_eq!(
+        [&again["id"], &again["shell"]],
+        [&json!(agent), &json!(shell)]
+    );
+    assert_eq!(tabs(&server), [pane]);
+    assert_eq!(server.close(&agent), 200);
+    assert_eq!(listed(&server)["id"], *shell);
 }
 
 #[cfg(windows)]

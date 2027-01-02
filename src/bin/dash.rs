@@ -129,7 +129,7 @@ mod owned {
         }
 
         let mut size = console::size().unwrap_or((80, 24));
-        let first = json!({ "tool": tool, "args": args, "cwd": cwd, "env": env, "cols": size.0, "rows": size.1 });
+        let first = json!({ "tool": tool, "args": args, "cwd": cwd, "env": env, "cols": size.0, "rows": size.1, "console": console::processes() });
         #[cfg(unix)]
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -261,6 +261,14 @@ mod console {
         io::stdin().is_terminal() && io::stdout().is_terminal()
     }
 
+    /// The shell of this terminal: the first process of its session.
+    pub fn processes() -> Vec<u32> {
+        // SAFETY: takes no pointers.
+        u32::try_from(unsafe { libc::getsid(0) })
+            .into_iter()
+            .collect()
+    }
+
     pub struct Raw(libc::termios);
 
     impl Raw {
@@ -325,12 +333,21 @@ mod console {
             CONSOLE_SCREEN_BUFFER_INFO, CTRL_C_EVENT, DISABLE_NEWLINE_AUTO_RETURN,
             ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
             ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleOutputCP,
-            GetConsoleScreenBufferInfo, GetStdHandle, ReadConsoleW, STD_INPUT_HANDLE,
-            STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode, SetConsoleOutputCP,
+            GetConsoleProcessList, GetConsoleScreenBufferInfo, GetStdHandle, ReadConsoleW,
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+            SetConsoleOutputCP,
         },
     };
 
     const UTF8: u32 = 65001;
+
+    /// All in this console, also the shell that dash was typed in.
+    pub fn processes() -> Vec<u32> {
+        let mut here = [0u32; 256];
+        // SAFETY: the pointer and length are of `here`.
+        let n = unsafe { GetConsoleProcessList(here.as_mut_ptr(), here.len() as u32) };
+        here.get(..n as usize).unwrap_or_default().to_vec()
+    }
 
     fn input() -> HANDLE {
         // SAFETY: takes no pointers.
@@ -469,13 +486,10 @@ mod shell {
         },
         Win32::{
             Foundation::{CloseHandle, FILETIME, HANDLE},
-            System::{
-                Console::GetConsoleProcessList,
-                Threading::{
-                    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
-                    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-                    QueryFullProcessImageNameW, TerminateProcess,
-                },
+            System::Threading::{
+                GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+                TerminateProcess,
             },
         },
     };
@@ -512,10 +526,7 @@ mod shell {
             if parent.0.is_null() || parent.started()? > self.started()? {
                 return None;
             }
-            let mut here = [0u32; 256];
-            // SAFETY: the pointer and length are of `here`.
-            let n = unsafe { GetConsoleProcessList(here.as_mut_ptr(), here.len() as u32) };
-            here.get(..n as usize)?.contains(&id).then_some(parent)
+            crate::console::processes().contains(&id).then_some(parent)
         }
 
         fn started(&self) -> Option<u64> {
