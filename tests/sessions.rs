@@ -260,6 +260,7 @@ fn opens_a_session_only_for_its_own_page_and_known_sessions() {
     for url in [
         "/skills",
         "/nav.js",
+        "/validate.mjs",
         "/draw.js",
         "/md.js",
         "/panes.js",
@@ -367,10 +368,12 @@ fn gives_nothing_to_a_client_that_is_not_logged_in() {
     for url in [
         "/",
         "/skills",
+        "/workflows",
         "/terminal",
         "/term.js",
         "/vendor/xterm.js",
         "/nav.js",
+        "/validate.mjs",
         "/draw.js",
         "/md.js",
         "/runs",
@@ -450,6 +453,7 @@ fn limits_methods_scripts_frames_and_slow_clients() {
         "/terminal",
         "/term.js",
         "/nav.js",
+        "/validate.mjs",
         "/api/skills",
         "/api/runs",
         "/nope",
@@ -1911,4 +1915,280 @@ fn shows_the_files_and_sub_agents_of_opencode_by_the_same_rules() {
     let id = items[at]["id"].as_str().unwrap();
     let reply = fresh.get(&format!("/api/file?session=ses_a&ref={at}&id={id}"));
     assert_eq!((reply.status, &*reply.text), (200, "png"));
+}
+
+/// The Workflows page, with the real runner. No agent CLI is on the PATH, so a run starts and its first step fails.
+#[test]
+fn a_workflow_is_checked_saved_run_and_deleted_only_with_the_right_checks() {
+    let home = Home::new();
+    let work = home.0.join("work & more");
+    fs::create_dir_all(&work).unwrap();
+    let cwd = work.to_str().unwrap();
+    home.log("s1.jsonl", &[typed(cwd)]);
+    let path = Path::new(&node()).parent().unwrap().to_path_buf();
+    let server = Server::start(&home, &[("PATH", path.to_str().unwrap())]);
+    let page = server.get("/workflows");
+    let (_, rest) = page
+        .text
+        .split_once("name=\"open-token\" content=\"")
+        .unwrap();
+    let token = &rest[..64];
+    let data = home.0.join("AppData/Local/agent-dashboard");
+    let file = |name: &str| data.join("workflows").join(name);
+    let names = || {
+        let all = server.json("/api/workflows")["flows"].clone();
+        let all = all.as_array().unwrap().iter();
+        all.map(|f| f["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(), ["feature"]);
+
+    let flow = |prompt: &str| {
+        json!({ "steps": [{ "id": "a", "tool": "claude", "prompt": prompt }] }).to_string()
+    };
+    let good = json!({ "name": "mine", "text": flow("{input}"), "places": [[0, 0], [5, -5.5]] });
+    let run = json!({ "name": "feature", "task": "x", "session": "s1" });
+    for (url, body) in [
+        ("/api/workflow-save", &good),
+        ("/api/workflow-delete", &json!({ "name": "feature" })),
+        ("/api/workflow-run", &run),
+        ("/api/workflow-stop", &json!({ "run": "r" })),
+    ] {
+        assert_eq!(server.send("GET", url, &[], "").status, 405);
+        for (status, header) in [
+            (401, ("cookie", "")),
+            (403, ("x-open-token", "")),
+            (403, ("origin", "http://evil.example")),
+            (403, ("origin", "")),
+            (403, ("host", "evil.example")),
+            (415, ("content-type", "text/plain")),
+        ] {
+            let reply = server.post(token, url, &[header], &body.to_string());
+            assert_eq!(reply.status, status, "{url} {header:?}");
+        }
+    }
+    for url in ["/api/workflows", "/api/workflow-runs", "/api/workflow-call"] {
+        for (status, header) in [
+            (401, ("cookie", "")),
+            (403, ("origin", "http://evil.example")),
+            (403, ("sec-fetch-site", "cross-site")),
+        ] {
+            assert_eq!(
+                server.send("GET", url, &[header], "").status,
+                status,
+                "{url}"
+            );
+        }
+    }
+    assert_eq!(names(), ["feature"]);
+    assert!(!data.join("flows").exists(), "nothing ran");
+
+    let post = |url: &str, body: Value| {
+        let reply = server.post(token, url, &[], &body.to_string());
+        let body: Value = serde_json::from_str(&reply.text).unwrap();
+        (reply.status, body)
+    };
+    let save = |change: Value| {
+        let mut body = good.clone();
+        for (key, value) in change.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        post("/api/workflow-save", body)
+    };
+    for name in [
+        "../mine",
+        r"..\mine",
+        "a/b",
+        "C:mine",
+        "mine.json",
+        "",
+        ".",
+        "nul",
+        "-x",
+        "a\u{0}",
+    ] {
+        assert_eq!(save(json!({ "name": name })).0, 400, "{name:?}");
+        let was = json!({ "was": name, "changed": 1 });
+        assert_eq!(save(was).0, 400, "was {name:?}");
+        let (status, _) = post("/api/workflow-delete", json!({ "name": name }));
+        assert_eq!(status, 400, "{name:?}");
+        let body = json!({ "name": name, "task": "x", "session": "s1" });
+        assert_eq!(post("/api/workflow-run", body).0, 404, "{name:?}");
+    }
+    // The runner says what is wrong, and nothing is left of it.
+    for (text, why) in [
+        (flow("{nope}"), "unknown reference {nope}"),
+        (flow(""), "prompt required"),
+        (r#"{"steps":[]}"#.into(), "non-empty"),
+        ("not JSON".into(), "JSON"),
+    ] {
+        let (status, body) = save(json!({ "text": text }));
+        assert_eq!(status, 400);
+        assert!(body["message"].as_str().unwrap().contains(why), "{body}");
+    }
+    assert_eq!(save(json!({ "places": [["x", 1]] })).0, 400);
+    assert_eq!(fs::read_dir(data.join("workflows")).unwrap().count(), 1);
+
+    let (status, body) = save(json!({}));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        fs::read_to_string(file("mine.json")).unwrap(),
+        flow("{input}")
+    );
+    let known = server.json("/api/workflows")["flows"][1].clone();
+    assert_eq!(
+        (&known["name"], &known["places"]),
+        (&json!("mine"), &json!([[0.0, 0.0], [5.0, -5.5]]))
+    );
+    assert_eq!(known["changed"], body["changed"]);
+    // Another flow has the name, or the file is not the one that the page read.
+    assert_eq!(save(json!({})).0, 409);
+    assert_eq!(save(json!({ "name": "MINE" })).0, 409);
+    assert_eq!(save(json!({ "was": "mine", "changed": 1 })).0, 409);
+    let renamed = json!({ "name": "other", "was": "mine", "changed": known["changed"] });
+    assert_eq!(save(renamed).0, 200);
+    assert_eq!(names(), ["feature", "other"]);
+    assert!(!file("mine.places.json").exists());
+
+    for (bad, status) in [
+        (json!({ "name": "gone", "task": "x", "session": "s1" }), 404),
+        (
+            json!({ "name": "other", "task": " ", "session": "s1" }),
+            400,
+        ),
+        (
+            json!({ "name": "other", "task": "x", "session": "no" }),
+            404,
+        ),
+        (json!({ "name": "other", "task": "x", "folder": cwd }), 404),
+        (json!({ "name": "other", "task": "x" }), 404),
+    ] {
+        assert_eq!(post("/api/workflow-run", bad.clone()).0, status, "{bad}");
+    }
+    assert!(!data.join("flows").exists(), "nothing ran");
+    let task = "--cwd \"& calc\n%PATH%";
+    let body = json!({ "name": "other", "task": task, "session": "s1" });
+    let (status, body) = post("/api/workflow-run", body);
+    assert_eq!(status, 200, "{body}");
+    let id = body["run"].as_str().unwrap();
+    let mut shown = Value::Null;
+    for _ in 0..100 {
+        shown = server.json("/api/workflow-runs")["runs"][0].clone();
+        if shown["status"] != "running" {
+            break;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        (&shown["id"], &shown["status"], &shown["name"]),
+        (&json!(id), &json!("failed"), &json!("other"))
+    );
+    assert_eq!(
+        (&shown["task"], &shown["cwd"], &shown["fromSession"]),
+        (&json!(task), &json!(cwd), &json!(false))
+    );
+    assert_eq!(shown["calls"][0]["call"], "01-a");
+    let call = server.json(&format!("/api/workflow-call?run={id}&call=01-a"));
+    assert_eq!(call["prompt"], task);
+    for query in [
+        "run=..&call=01-a",
+        "run=../flows&call=01-a",
+        &format!("run={id}&call=../01-a"),
+        &format!("run={id}"),
+    ] {
+        let reply = server.get(&format!("/api/workflow-call?{query}"));
+        assert_eq!(reply.status, 404, "{query}");
+    }
+
+    assert_eq!(
+        post("/api/workflow-delete", json!({ "name": "other" })).0,
+        200
+    );
+    assert_eq!(names(), ["feature"]);
+    assert!(!file("other.places.json").exists());
+}
+
+/// The runner ends its own agents (flows/run.test.mjs). The server only asks it, with a file in the folder of the run.
+#[test]
+fn a_run_is_stopped_through_its_folder_and_only_while_it_runs() {
+    let home = Home::new();
+    let server = Server::start(&home, &[]);
+    let token = server.token();
+    let data = home.0.join("AppData/Local/agent-dashboard");
+    let runs = data.join("flows");
+    let write = |id: &str, change: Value| {
+        // The pid is that of the server: it must not matter.
+        let mut summary = json!({ "pid": server.process.id(), "finished": null, "error": null, "calls": [
+            { "call": "01-a", "tool": "claude", "status": "running" },
+        ] });
+        for (key, value) in change.as_object().unwrap() {
+            summary[key] = value.clone();
+        }
+        fs::create_dir_all(runs.join(id)).unwrap();
+        fs::write(runs.join(id).join("summary.json"), summary.to_string()).unwrap();
+    };
+    let stop = |run: &str| {
+        let body = json!({ "run": run }).to_string();
+        let reply = server.post(&token, "/api/workflow-stop", &[], &body);
+        let body: Value = serde_json::from_str(&reply.text).unwrap();
+        (reply.status, body["message"].as_str().unwrap().to_string())
+    };
+    write("live", json!({}));
+    write("ended", json!({ "finished": 1 }));
+    write("dead", json!({}));
+    let old = std::time::SystemTime::now() - Duration::from_secs(120);
+    let file = fs::File::options()
+        .write(true)
+        .open(runs.join("dead/summary.json"));
+    file.unwrap().set_modified(old).unwrap();
+    // A run outside of the folder of the runs.
+    fs::create_dir_all(data.join("outside")).unwrap();
+    fs::copy(
+        runs.join("live/summary.json"),
+        data.join("outside/summary.json"),
+    )
+    .unwrap();
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../outside",
+        r"..\outside",
+        "live/../../outside",
+        "live/",
+        "gone",
+        data.join("outside").to_str().unwrap(),
+    ] {
+        assert_eq!(stop(bad).0, 404, "{bad:?}");
+    }
+    assert_eq!(stop("ended").0, 409);
+    let (status, why) = stop("dead");
+    assert!(status == 409 && why.contains("no sign of life"), "{why}");
+    for id in ["live", "ended", "dead"] {
+        assert!(!runs.join(id).join("stop").exists(), "{id}");
+    }
+    assert!(!data.join("outside/stop").exists());
+
+    std::thread::scope(|scope| {
+        // Stands for the runner.
+        scope.spawn(|| {
+            for _ in 0..200 {
+                if runs.join("live/stop").exists() {
+                    let calls =
+                        json!([{ "call": "01-a", "tool": "claude", "status": "stopped" }]);
+                    let end = json!({ "finished": 1, "stopped": true, "error": "Stopped.", "calls": calls });
+                    return write("live", end);
+                }
+                sleep(Duration::from_millis(50));
+            }
+        });
+        assert_eq!(stop("live").0, 200);
+    });
+    let all = server.json("/api/workflow-runs")["runs"].clone();
+    let live = all.as_array().unwrap().iter().find(|r| r["id"] == "live");
+    let live = live.unwrap();
+    assert_eq!(
+        (&live["status"], &live["calls"][0]["status"]),
+        (&json!("stopped"), &json!("stopped"))
+    );
 }

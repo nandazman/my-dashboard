@@ -564,6 +564,62 @@ async fn the_panes_come_back_after_the_server_was_killed() {
     );
 }
 
+/// The steps of flows/run.mjs, from the summary that it writes in the folder of the dashboard.
+#[tokio::test]
+async fn the_steps_of_a_flow_run_are_sub_agents_of_its_parent() {
+    let server = Server::start_as(Path::new(env!("CARGO_BIN_EXE_agent-dashboard-rs")), None);
+    let logs = server.home.join(".claude/projects/proj");
+    let line = json!({ "type": "user", "cwd": server.home, "timestamp": "2026-01-01T00:00:00.000Z", "message": { "content": "step" } });
+    for id in ["kid", "orphan"] {
+        fs::write(logs.join(format!("{id}.jsonl")), line.to_string()).unwrap();
+    }
+    let data = if cfg!(windows) { "" } else { ".local/state" };
+    let runs = server.home.join(data).join("agent-dashboard/flows");
+    let write = |run: &str, parent: &str, child: &str| {
+        let calls = runs.join(run).join("calls");
+        fs::create_dir_all(&calls).unwrap();
+        fs::write(calls.join("01-plan.prompt.txt"), "the prompt").unwrap();
+        fs::write(calls.join("01-plan.output.txt"), "the report").unwrap();
+        let summary = json!({ "parentSessionId": parent, "finished": null, "calls": [
+            { "call": "01-plan", "tool": "claude", "model": "haiku", "status": "running", "sessionId": child, "started": 1.0e12 },
+            { "call": "../../x", "tool": "claude", "status": "ok" },
+        ] });
+        let file = runs.join(run).join("summary.json");
+        fs::write(file, summary.to_string()).unwrap();
+    };
+    write("r1", "here", "kid");
+    write("r2", "nobody", "orphan");
+    let read = |path: &str| {
+        let answer = get(server.port, path, &server.cookie);
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<Value>(body).unwrap()
+    };
+    let body = read("/api/runs");
+    let mut ids: Vec<_> = body["sessions"].as_array().unwrap().iter().collect();
+    ids.sort_by_key(|s| s["id"].as_str());
+    assert_eq!(
+        ids.iter().map(|s| &s["id"]).collect::<Vec<_>>(),
+        ["here", "orphan"]
+    );
+    let agents = ids[0]["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(
+        (&agents[0]["id"], &agents[0]["description"]),
+        (&json!("flow-r1-01-plan"), &json!("plan · claude · running"))
+    );
+    assert_eq!(
+        (&ids[0]["status"], &agents[0]["status"]),
+        (&json!("active"), &json!("running"))
+    );
+    let run = read("/api/run?session=here&id=flow-r1-01-plan");
+    assert_eq!(
+        (&run["prompt"], &run["report"]),
+        (&json!("the prompt"), &json!("the report"))
+    );
+    let history = read("/api/history?session=here&agent=flow-r1-01-plan");
+    assert!(history["steps"].is_array(), "{history}");
+}
+
 /// Silent clients keep their place only until the second ping.
 #[cfg(windows)]
 #[tokio::test]

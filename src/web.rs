@@ -24,6 +24,7 @@ use crate::{
     asks::{self, Refused},
     auth::{self, Access, Device, same},
     codex, codex_refs, files,
+    flows::{self, NotStopped},
     hidden::Hidden,
     history::Ask,
     js,
@@ -36,6 +37,7 @@ use crate::{
     stop,
     tailscale::{Seen, Visit},
     terminals::{Saved, Start, Terminal, Terminals, Tool},
+    workflows::{self, Wrong},
 };
 
 const MAX_BODY: usize = 64 * 1024;
@@ -46,10 +48,13 @@ const MAX_LISTS: usize = 20;
 const MAX_PROMPT: usize = 12_000; // a Windows command line holds 32,767 characters, and quotes are escaped
 
 pub struct Sessions {
-    /// Only the Sessions page gets this, so only that page can open a session, a folder or a file. New on every start.
+    /// Only the Sessions and Workflows pages get this, so only those can open a session, a folder or a file, or
+    /// start a workflow. New on every start.
     token: String,
     /// The folder of Claude Code.
     claude: PathBuf,
+    /// The runs of flows/run.mjs, see flows.rs.
+    flows: PathBuf,
     terminals: Arc<Terminals>,
     live: LiveReader,
     scanner: Mutex<Scanner>,
@@ -72,6 +77,9 @@ type Pairs = Query<Vec<(String, String)>>;
 pub type Reply = (StatusCode, String);
 
 pub fn router(token: String, terminals: Arc<Terminals>) -> (Arc<Sessions>, Router) {
+    if let Err(e) = workflows::prepare() {
+        let _ = writeln!(std::io::stderr(), "No first workflow: {e}.");
+    }
     let home = std::env::home_dir().unwrap_or_default();
     // OPENCODE_DB_PATH replaces the database in tests.
     let db = std::env::var_os("OPENCODE_DB_PATH")
@@ -83,6 +91,7 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> (Arc<Sessions>, Route
     let app = Arc::new(Sessions {
         token,
         claude: home.join(".claude"),
+        flows: auth::folder().join("flows"),
         terminals,
         live: LiveReader::claude(),
         scanner: Mutex::default(),
@@ -109,7 +118,13 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> (Arc<Sessions>, Route
                 page(include_str!("../public/skills.html"), "", &headers)
             }),
         )
+        .route("/workflows", get(workflows_page))
         .route("/nav.js", asset(SCRIPT, include_str!("../public/nav.js")))
+        // The runner has the same file.
+        .route(
+            "/validate.mjs",
+            asset(SCRIPT, include_str!("../flows/validate.mjs")),
+        )
         .route(
             "/history.js",
             asset(SCRIPT, include_str!("../public/history.js")),
@@ -147,6 +162,13 @@ pub fn router(token: String, terminals: Arc<Terminals>) -> (Arc<Sessions>, Route
         .route("/api/refs", get(references))
         .route("/api/history", get(history))
         .route("/api/file", get(file))
+        .route("/api/workflows", get(list_workflows))
+        .route("/api/workflow-runs", get(workflow_runs))
+        .route("/api/workflow-call", get(workflow_call))
+        .route("/api/workflow-save", any(post_workflow_save))
+        .route("/api/workflow-delete", any(post_workflow_delete))
+        .route("/api/workflow-run", any(post_workflow_run))
+        .route("/api/workflow-stop", any(post_workflow_stop))
         .route("/api/open-session", any(post_session))
         .route("/api/pick-folder", any(post_pick))
         .route("/api/stop", any(post_stop))
@@ -354,6 +376,11 @@ async fn sessions_page(State(app): State<App>, headers: HeaderMap) -> Response {
     page(include_str!("../public/index.html"), &app.token, &headers)
 }
 
+async fn workflows_page(State(app): State<App>, headers: HeaderMap) -> Response {
+    let html = include_str!("../public/workflows.html");
+    page(html, &app.token, &headers)
+}
+
 /// The name of this computer. The same dashboard can be open for several computers, so every page shows it.
 static HOST: LazyLock<String> = LazyLock::new(|| {
     // ponytail: Windows cuts this one after 15 characters. GetComputerNameExW has the whole name.
@@ -398,7 +425,8 @@ pub fn page(html: &str, token: &str, asked: &HeaderMap) -> Response {
         ("", "")
     };
     let host = &*HOST;
-    let badge = format!(r#"<span class="host" translate="no"><span>{host} · {os}</span>{flag}</span>"#);
+    let badge =
+        format!(r#"<span class="host" translate="no"><span>{host} · {os}</span>{flag}</span>"#);
     let html = html
         .replace("{{NONCE}}", &nonce)
         .replacen("{{HOST}}", &format!("{host}{remote}"), 1)
@@ -657,6 +685,9 @@ async fn runs(State(app): State<App>, query: Pairs) -> Response {
             session.hidden = hidden.has(&session.id);
         }
     }
+    let root = app.flows.clone();
+    let steps = blocking(move || flows::read(&root, js::now())).await;
+    flows::nest(&mut sessions, steps.unwrap_or_default());
     let shown = sessions.iter().filter(|s| !s.hidden);
     let shown = shown.filter_map(|s| s.terminal.as_ref());
     // The layout has the shell, also while an agent has its pane.
@@ -675,14 +706,28 @@ fn param<'a>(query: &'a Pairs, name: &str) -> &'a str {
     found.map_or("", |(_, value)| value)
 }
 
+/// The step of a flow run that is listed as this sub-agent.
+async fn flow_step(app: &App, session: &str, agent: &str) -> Option<flows::Step> {
+    let (root, session, agent) = (app.flows.clone(), session.to_string(), agent.to_string());
+    let find = move || flows::find(&root, js::now(), &session, &agent);
+    blocking(find).await.flatten()
+}
+
 async fn run(State(app): State<App>, query: Pairs) -> Response {
+    let (id, session) = (param(&query, "id"), param(&query, "session"));
+    if let Some(step) = flow_step(&app, session, id).await {
+        let (prompt, report) = step.prompt_and_report();
+        let body = json!({ "id": id, "prompt": prompt, "report": report, "files": [] });
+        return Json(body).into_response();
+    }
     let scan = app.scan().await;
     // Looked up by id in the listed set, never by path.
-    let (id, session) = (param(&query, "id"), param(&query, "session"));
     let Some(detail) = scan.detail(id, session).cloned() else {
         let (child, parent) = (id.to_string(), session.to_string());
         let found = if codex::valid_id(session) && codex::valid_id(id) {
-            blocking(move || codex::run(&child, &parent)).await.flatten()
+            blocking(move || codex::run(&child, &parent))
+                .await
+                .flatten()
         } else {
             app.opencode(move |o| o.run(&child, &parent, js::now()))
                 .await
@@ -750,7 +795,14 @@ async fn references(State(app): State<App>, query: Pairs) -> Response {
 /// The steps of a main chat (without `agent`) or a sub-agent, newest first, or with `step` the details of one.
 async fn history(State(app): State<App>, query: Pairs) -> Response {
     let get = |name| param(&query, name).to_string();
-    let (session, agent, step) = (get("session"), get("agent"), get("step"));
+    let (mut session, mut agent, step) = (get("session"), get("agent"), get("step"));
+    // A step of a flow run has a session of its own, and its steps are those of that main chat.
+    if let Some(own) = flow_step(&app, &session, &agent)
+        .await
+        .and_then(|s| s.session)
+    {
+        (session, agent) = (own, String::new());
+    }
     let some = |name| Some(get(name)).filter(|id| !id.is_empty());
     let ask = Ask {
         before: some("before"),
@@ -1130,7 +1182,10 @@ async fn send_message(app: &App, body: Value) -> Reply {
         return (StatusCode::PAYLOAD_TOO_LARGE, message);
     }
     // A control character could end the paste early or press a key of its own.
-    if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
         let message = "The message has a character that cannot be sent.";
         return (StatusCode::BAD_REQUEST, message.into());
     }
@@ -1252,19 +1307,8 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
             return fail(StatusCode::NOT_FOUND, "Unknown terminal.");
         };
         cwd
-    } else if let Some(dir) = body["folder"].as_str() {
-        picked_folder(app, dir)?
     } else {
-        // The folder comes from the logs, by session id.
-        let sessions = app.recorded_sessions(app.live.read().await).await;
-        let Some(known) = sessions.into_iter().find(|s| body["session"] == *s.id) else {
-            return fail(StatusCode::NOT_FOUND, "Unknown session.");
-        };
-        let Some(cwd) = known.cwd else {
-            let message = "The folder of that session no longer exists.";
-            return fail(StatusCode::CONFLICT, message);
-        };
-        cwd
+        working_folder(app, body).await?
     };
     let not_started = |e: crate::Error| {
         let message = format!("Could not start {}: {e}", tool.name());
@@ -1272,6 +1316,22 @@ async fn open_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply> {
     };
     let start = Start::fresh(tool, prompt, cwd).map_err(not_started)?;
     app.terminals.start(start).await.map_err(not_started)
+}
+
+/// The folder that a request names: one that was picked, or that of a recorded session.
+async fn working_folder(app: &App, body: &Value) -> Result<String, Reply> {
+    if let Some(dir) = body["folder"].as_str() {
+        return picked_folder(app, dir);
+    }
+    // The folder comes from the logs, by session id.
+    let sessions = app.recorded_sessions(app.live.read().await).await;
+    let Some(known) = sessions.into_iter().find(|s| body["session"] == *s.id) else {
+        return Err((StatusCode::NOT_FOUND, "Unknown session.".into()));
+    };
+    known.cwd.ok_or_else(|| {
+        let message = "The folder of that session no longer exists.";
+        (StatusCode::CONFLICT, message.into())
+    })
 }
 
 /// A path in the request only counts if the user picked it in the dialog of this server.
@@ -1347,6 +1407,150 @@ async fn resume_session(app: &App, body: &Value) -> Result<Arc<Terminal>, Reply>
         let message = format!("Could not start {}: {e}", tool.name());
         (StatusCode::INTERNAL_SERVER_ERROR, message)
     })
+}
+
+async fn list_workflows() -> Response {
+    let list = blocking(workflows::all).await.unwrap_or_default();
+    Json(json!({ "flows": list })).into_response()
+}
+
+/// Of every flow, also those that a session started.
+async fn workflow_runs(State(app): State<App>) -> Response {
+    let root = app.flows.clone();
+    let runs = blocking(move || flows::all(&root, js::now())).await;
+    Json(json!({ "runs": runs.unwrap_or_default() })).into_response()
+}
+
+async fn workflow_call(State(app): State<App>, query: Pairs) -> Response {
+    let (run, call) = (
+        param(&query, "run").to_string(),
+        param(&query, "call").to_string(),
+    );
+    let root = app.flows.clone();
+    let read = move || flows::call(&root, js::now(), &run, &call);
+    blocking(read).await.flatten().map_or_else(
+        || StatusCode::NOT_FOUND.into_response(),
+        |(prompt, output)| Json(json!({ "prompt": prompt, "output": output })).into_response(),
+    )
+}
+
+fn why_wrong(wrong: Wrong) -> Reply {
+    let bad = |message: &str| (StatusCode::BAD_REQUEST, message.to_string());
+    match wrong {
+        Wrong::Name => bad(
+            "Use letters, digits, _ or - for the name, at most 60, and start with a letter or digit.",
+        ),
+        Wrong::Places => bad("Those are not places on the canvas."),
+        Wrong::Unknown => (
+            StatusCode::NOT_FOUND,
+            "There is no saved workflow with that name.".into(),
+        ),
+        Wrong::Flow(why) => (StatusCode::BAD_REQUEST, why),
+        Wrong::Changed(why) => (StatusCode::CONFLICT, why.into()),
+        Wrong::File(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn post_workflow_save(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let body = match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => body,
+        Err(refused) => return answer(refused),
+    };
+    let text = |name: &str| body[name].as_str().unwrap_or("").to_string();
+    let was = body["was"].as_str().map(Into::into);
+    let was = was.map(|was: String| (was, body["changed"].as_f64().unwrap_or(-1.0)));
+    let (name, flow, places) = (text("name"), text("text"), body["places"].clone());
+    // On its own, so that a page that goes away does not leave it half done.
+    let save = async move {
+        let was = was.as_ref().map(|(was, at)| (&**was, *at));
+        workflows::save(&name, was, &flow, &places).await
+    };
+    match tokio::spawn(save).await {
+        Ok(Ok(changed)) => Json(json!({ "changed": changed })).into_response(),
+        Ok(Err(wrong)) => answer(why_wrong(wrong)),
+        Err(e) => answer((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+async fn post_workflow_delete(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let body = match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => body,
+        Err(refused) => return answer(refused),
+    };
+    let done = workflows::delete(body["name"].as_str().unwrap_or("")).await;
+    answer(match done {
+        Ok(()) => (StatusCode::OK, "Workflow deleted.".into()),
+        Err(wrong) => why_wrong(wrong),
+    })
+}
+
+async fn post_workflow_run(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let started = match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => run_workflow(&app, body).await,
+        Err(refused) => Err(refused),
+    };
+    match started {
+        Ok(run) => Json(json!({ "run": run })).into_response(),
+        Err(refused) => answer(refused),
+    }
+}
+
+async fn post_workflow_stop(
+    State(app): State<App>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let body = match guarded(&app.token, method, &headers, body).await {
+        Ok(body) => body,
+        Err(refused) => return answer(refused),
+    };
+    let run = body["run"].as_str().unwrap_or("");
+    answer(match flows::stop(&app.flows, run).await {
+        Ok(done) => (StatusCode::OK, done.into()),
+        Err(NotStopped::Unknown) => (StatusCode::NOT_FOUND, "Unknown run.".into()),
+        Err(NotStopped::Why(why)) => (StatusCode::CONFLICT, why.into()),
+        Err(NotStopped::File(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    })
+}
+
+/// The folder is found as for a new session. What a step may do there is up to the saved flow.
+async fn run_workflow(app: &App, body: Value) -> Result<String, Reply> {
+    let text = |name: &str| body[name].as_str().unwrap_or("").to_string();
+    let (name, task) = (text("name"), text("task"));
+    if js::trim(&task).is_empty() || task.contains('\0') {
+        return Err((StatusCode::BAD_REQUEST, "Write a task first.".into()));
+    }
+    if task.encode_utf16().count() > MAX_PROMPT {
+        let message = format!("The task is over {MAX_PROMPT} characters.");
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, message));
+    }
+    let cwd = working_folder(app, &body).await?;
+    if !std::path::Path::new(&cwd).is_dir() {
+        let message = "That folder no longer exists.";
+        return Err((StatusCode::CONFLICT, message.into()));
+    }
+    // On its own, so that a page that goes away does not leave it half started.
+    let start = tokio::spawn(async move { workflows::start(&name, &task, &cwd).await });
+    match start.await {
+        Ok(started) => started.map_err(why_wrong),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
 }
 
 async fn named(app: &App, body: &Value) -> Option<Named> {

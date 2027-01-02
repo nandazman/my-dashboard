@@ -36,6 +36,12 @@ The first release, planned as 1.0.0.
 - Token totals and context size where the agent records them.
 - Skills page that lists the skills of your agents.
 
+#### Workflows
+
+- Workflows page: build a flow of steps for Claude Code, Codex and opencode on a canvas, with parallel steps, loops and conditions, and start it with a task in a folder. Needs Node.js.
+- Past and running runs, with the status, prompt, output, time and tokens of each step.
+- Stop button for a running run, also one started from the command line or a chat session.
+
 #### Desktop app
 
 - Window with a tray icon, notifications and an optional start at login.

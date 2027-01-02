@@ -1,6 +1,6 @@
 // The inside of an open session (steps, timeline, canvas, references) and its sub-agent side panel, used by the Sessions page.
 const RunsDraw = (() => {
-  const { el, put, set, count, icon, mark, sync, md, toast, makePanel, makeCanvas } = Dash;
+  const { el, put, set, count, icon, mark, sync, md, toast, makePanel, makeCanvas, makeConfirm } = Dash;
   document.head.append(Object.assign(document.createElement('style'), { textContent: `
   .inside { padding: 0.35rem 1.25rem 1.25rem 2.95rem; container-type: inline-size; }
   .waiting > .inside { padding-top: 0; }
@@ -47,12 +47,8 @@ const RunsDraw = (() => {
   .cell.root.running { background: var(--tint); }
   .cell.root.waiting { background: var(--wait-tint); }
   .why { font-size: 0.89rem; font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .halt { display: flex; flex-wrap: wrap; gap: 0.35rem; }
-  .halt p { flex: 1 1 100%; }
-  .halt p:empty { display: none; }
   .tool-acts .shut.asks { order: 1; flex: 1 1 100%; justify-content: flex-end; }
   .tool-acts .shut p { text-align: right; }
-  .halt .risk { color: var(--danger); box-shadow: inset 0 0 0 1px var(--danger); }
   /* On a step card it is the lower end of the card. */
   .cell:has(+ .halt:not([hidden])) { padding-bottom: 0.3rem; border-bottom: 0; border-radius: 8px 8px 0 0; }
   .cell + .halt { padding: 0.15rem 0.7rem 0.6rem; border: 1px solid var(--line); border-top: 0; border-radius: 0 0 8px 8px; }
@@ -209,47 +205,7 @@ const RunsDraw = (() => {
   /* ---------- Stop and close ---------- */
   // Only the server's own terminals can be stopped from here. "unknown" is quiet, as during a long command.
   const runsHere = (s) => !!s.terminal && s.terminal.exited === null;
-  const canStop = (s, a) => s.source !== 'codex' && runsHere(s) && (isOpen(a) || (a.status === 'unknown' && s.status === 'active'));
-  // The first click asks, the second acts. Cancel comes first, so that a double click does nothing.
-  // words: the button, the button that confirms, and what shows meanwhile.
-  function makeConfirm([text, confirm, busy], testId, act) {
-    const box = el('div', 'halt'), add = (className, text, id, act) => {
-      const b = el('button', `btn ${className}`, text);
-      b.type = 'button';
-      b.dataset.testId = id;
-      b.onclick = act;
-      box.append(b);
-      return b;
-    };
-    const show = (asks) => { first.hidden = asks; cancel.hidden = sure.hidden = note.hidden = !asks; box.classList.toggle('asks', asks); };
-    const first = add('risk', text, testId, () => { show(true); cancel.focus(); });
-    const cancel = add('quiet', 'Cancel', `${testId}-cancel`, () => { show(false); first.focus(); });
-    const sure = add('risk', confirm, `${testId}-confirm`, async () => {
-      show(false);
-      first.disabled = true;
-      put(first, busy);
-      await act();
-      first.disabled = false;
-      put(first, text);
-    });
-    const note = el('p');
-    note.id = `${testId}-note`;
-    first.after(note);
-    box.onkeydown = (e) => { if (e.key === 'Escape' && first.hidden) { e.stopPropagation(); cancel.click(); } };
-    set(box, { role: 'group' });
-    show(false);
-    // label: what it does, in full. about: what the user has to know before confirming.
-    box.update = (on, label, about = '') => {
-      if (!on) show(false);
-      box.hidden = !on;
-      put(note, about);
-      if (about) set(sure, { 'aria-describedby': note.id });
-      set(box, { 'aria-label': label });
-      set(first, { 'aria-label': label });
-      set(sure, { 'aria-label': `Confirm: ${label[0].toLowerCase()}${label.slice(1)}` });
-    };
-    return box;
-  }
+  const canStop = (s, a) => !a.id.startsWith('flow-') && s.source !== 'codex' && runsHere(s) && (isOpen(a) || (a.status === 'unknown' && s.status === 'active'));
   const makeStop = (session, agent, testId) => makeConfirm(['Stop', 'Confirm stop', 'Stopping…'], testId, () => go.stop(session, agent));
 
   // A shell in the folder of the session.
@@ -655,7 +611,7 @@ const RunsDraw = (() => {
     }
     put(meta, facts(step.title, LABELS[status], took(a, now), modelOf(a)));
     meta.classList.toggle('running', status === 'running');
-    put(extra, facts(a.agentType, a.effort && `effort ${a.effort}`, !s.source && count(a.tools ?? 0, 'tool call')));
+    put(extra, facts(a.agentType, a.effort && `effort ${a.effort}`, !s.source && !a.id.startsWith('flow-') && count(a.tools ?? 0, 'tool call')));
     extra.hidden = !extra.textContent;
     why.hidden = status !== 'waiting' || !a.waitingFor;
     put(why, a.waitingFor || '');

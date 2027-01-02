@@ -12,6 +12,7 @@ mod codex_refs;
 #[cfg(windows)]
 mod conpty;
 mod files;
+mod flows;
 mod hidden;
 mod history;
 #[cfg(windows)]
@@ -32,6 +33,7 @@ mod stop;
 mod tailscale;
 mod terminals;
 mod web;
+mod workflows;
 
 use std::{
     io::{self, Write},
